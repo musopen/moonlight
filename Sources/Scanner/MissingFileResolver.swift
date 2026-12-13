@@ -262,6 +262,9 @@ final class MissingFileResolver {
         durable.albumArtist = candidate.albumArtist
         durable.album = candidate.album
         durable.composer = candidate.composer
+        durable.artistSort = candidate.artistSort
+        durable.albumArtistSort = candidate.albumArtistSort
+        durable.composerSort = candidate.composerSort
         durable.genre = candidate.genre
         durable.year = candidate.year
         durable.trackNumber = candidate.trackNumber

@@ -34,6 +34,10 @@ struct RadioStation: Equatable, Identifiable, Sendable {
     let logoURL: String?
     let alternateStreamURLs: [String]
 
+    var usesHTTP: Bool {
+        RadioWebURL.validated(streamURL)?.scheme?.lowercased() == "http"
+    }
+
     init(
         id: Int64,
         stationUUID: String,

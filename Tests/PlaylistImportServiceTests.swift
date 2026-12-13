@@ -30,6 +30,22 @@ final class PlaylistImportServiceTests: XCTestCase {
         XCTAssertEqual(entries[0].resolvedURL?.path, "/Music/Track One.flac")
     }
 
+    func testExternalVolumePathsAndDecodedFilenameFallback() throws {
+        let song = try insertTrack(path: "/Volumes/Music SSD/Ángel Romero/Track One.m4a")
+        _ = try insertTrack(path: "/Music/Track One.m4a")
+        let moved = try insertTrack(path: "/Volumes/Music SSD/Track Two.m4a")
+        let url = try writePlaylist("""
+            #EXTM3U
+            /Volumes/Music SSD/Ángel Romero/Track One.m4a
+            file://localhost/Volumes/Music%20SSD/%C3%81ngel%20Romero/Track%20One.m4a
+            file:///Volumes/Old/Track%20Two.m4a
+            https://example.test/Track%20Two.m4a
+            https://example.test/Track Two.m4a
+            """, named: "Music.m3u")
+        let preview = try manager.read { try PlaylistImportService.preview(urls: [url], in: $0) }.single
+        XCTAssertEqual(preview.items.map { $0.matchedTrack?.dbId }, [song, song, moved, nil, nil])
+    }
+
     func testPreviewMatchesExactPathAndLeavesAmbiguousFilenameUnresolved() throws {
         _ = try insertTrack(path: "/Music/One.flac")
         _ = try insertTrack(path: "/Music/A/Same.flac")

@@ -153,11 +153,16 @@ struct TransportBarView: View {
                 controller.dismissPlaybackError()
             }
         } message: {
-            Text(controller.playbackError ?? "This track could not be played.")
+            if let station = controller.failedRadioStation {
+                Text("“\(station.name)” couldn’t play. \(controller.playbackError ?? "")\n\nSelect the station again to retry, or try another station.")
+            } else {
+                Text(controller.playbackError ?? "This track could not be played.")
+            }
         }
     }
 
     private var playbackErrorTitle: String {
+        if controller.failedRadioStation != nil { return "Radio Stream Unavailable" }
         if controller.playbackFolderUnavailable {
             return "Music Folder Unavailable"
         }

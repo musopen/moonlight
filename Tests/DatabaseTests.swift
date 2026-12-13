@@ -24,6 +24,36 @@ final class DatabaseTests: XCTestCase {
         temporaryDirectory = nil
     }
 
+    func testBrowseSortsByTagsAndAccentsWithoutRenamingOrMerging() async throws {
+        try db.write { database in
+            let rows: [(String, String?, String?, String?, String, String?)] = [
+                ("Ángel Romero", nil, nil, nil, "Álvaro", nil),
+                ("Zed", nil, nil, nil, "Zed", nil),
+                ("Mary", nil, nil, nil, "Dvořák", nil),
+                ("The Band", nil, nil, nil, "Zed", nil),
+                ("The Band", nil, "Band, The", nil, "Frédéric Chopin", "Chopin, Frédéric"),
+                ("Soloist", "The Choir", "Zzz", "Choir, The", "Frédéric Chopin", nil),
+                ("Angel Romero", nil, nil, nil, "Alvaro", nil)
+            ]
+            for (index, row) in rows.enumerated() {
+                var track = Track(fileURL: "file:///tmp/\(index).mp3", artist: row.0, albumArtist: row.1,
+                                  composer: row.4, artistSort: row.2, albumArtistSort: row.3,
+                                  composerSort: row.5, dateAdded: Date())
+                try track.insert(database)
+            }
+        }
+        await LibraryScanner(db: db).rebuildDerivedData()
+        try db.read { database in
+            let smart = try SmartPlaylistEvaluator.tracks(matching: .playCountAtLeast(0), in: database)
+            XCTAssertEqual(smart.map { $0.albumArtist ?? $0.artist },
+                           ["Angel Romero", "Ángel Romero", "The Band", "The Band", "The Choir", "Mary", "Zed"])
+            XCTAssertEqual(try LibraryBrowseQuery.artists(in: database).map(\.name),
+                           ["Angel Romero", "Ángel Romero", "The Band", "The Choir", "Mary", "Zed"])
+            XCTAssertEqual(try LibraryBrowseQuery.composers(in: database),
+                           ["Alvaro", "Álvaro", "Frédéric Chopin", "Dvořák", "Zed"])
+        }
+    }
+
     func testSchemaCreates() throws {
         // Verify all expected tables exist
         let tables = try db.read { db in

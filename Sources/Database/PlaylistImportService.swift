@@ -114,6 +114,9 @@ enum PlaylistImportService {
         roots: [URL]
     ) -> Track? {
         let rawPath = entry.rawPath.trimmingCharacters(in: .newlines)
+        // A stream is never a local library match, even with the same filename.
+        if let url = URL(string: rawPath.trimmingCharacters(in: .whitespaces)),
+           url.scheme != nil, !url.isFileURL, url.host != nil { return nil }
         var candidates: [URL] = []
         if let absolute = entry.resolvedURL { candidates.append(absolute) }
         if !rawPath.hasPrefix("/") && URL(string: rawPath)?.isFileURL != true {
@@ -123,7 +126,8 @@ enum PlaylistImportService {
         for candidate in candidates {
             if let track = byPath[candidate.path] { return track }
         }
-        let name = normalizedFileName(URL(fileURLWithPath: rawPath).lastPathComponent)
+        let filename = entry.resolvedURL?.lastPathComponent ?? URL(fileURLWithPath: rawPath).lastPathComponent
+        let name = normalizedFileName(filename)
         guard let sameNamed = byName[name], sameNamed.count == 1 else { return nil }
         return sameNamed[0]
     }

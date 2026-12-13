@@ -1,0 +1,4 @@
+channel_id,display_name,old_url,verified_url,bitrate_kbps,source_url,duplicate_id
+34ee8cf7-b125-4486-a686-4780ec3410f1,"Classical NEPM (WFCR-HD) - Amherst, MA",http://nepr.iad.streamguys1.com/WFCR.mp3,https://nepr.streamguys1.com/WFCR-HD.mp3,320,https://www.nepm.org/schedules,
+a2e326c6-dda7-4373-a8bc-fa069e2a3df3,WSCL 89.5 FM Classical Delmarva,https://26443.live.streamtheworld.com/WESMFM.mp3,https://playerservices.streamtheworld.com/api/livestream-redirect/WSCLFM.mp3,56,https://www.delmarvapublicmedia.org/programming-notes,58e5e287-ec12-46b6-ba7f-78ce5700ff55
+e61199c7-76e2-4a39-92c9-4e0531a5d4ca,Wisconsin Public Radio - WPR Music,http://wpr-ice.streamguys.net/wpr-ideas-mp3-64,https://wpr-ice.streamguys1.com/wpr-music-mp3-96,128,https://www.wpr.org/new/wpr-music,3d4cdb05-7975-4f31-9cdb-17dba8bbfe9f

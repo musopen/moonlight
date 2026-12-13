@@ -81,12 +81,34 @@ enum LibraryAlbumQuery {
 #endif
 
 enum LibraryBrowseQuery {
+    // Never sort an ensemble by an unrelated soloist's name.
+    static let artistSortKey = """
+        CASE WHEN album_artist IS NULL THEN artist_sort
+             WHEN album_artist = artist THEN COALESCE(album_artist_sort, artist_sort)
+             ELSE album_artist_sort END
+        """
+
+#if os(macOS)
+    // Match the scanner's album-artist grouping. Prefer an explicit key even
+    // when only some files have it, breaking conflicts consistently by name.
+    static func artists(in db: Database) throws -> [Artist] {
+        try Artist.fetchAll(db, sql: """
+            SELECT artists.* FROM artists
+            JOIN tracks t ON t.artist_id = artists.id
+            WHERE \(LibraryTrackQuery.catalogPredicate(tableAlias: "t"))
+            GROUP BY artists.id
+            ORDER BY COALESCE(MIN(\(artistSortKey)), artists.name) COLLATE libraryName, artists.name
+        """)
+    }
+#endif
+
     static func composers(in db: Database) throws -> [String] {
         try String.fetchAll(db, sql: """
-            SELECT DISTINCT composer FROM tracks
+            SELECT composer FROM tracks
             WHERE composer IS NOT NULL AND composer != ''
               AND \(LibraryTrackQuery.catalogPredicate())
-            ORDER BY composer COLLATE NOCASE
+            GROUP BY composer
+            ORDER BY COALESCE(MIN(composer_sort), composer) COLLATE libraryName, composer
         """)
     }
 
@@ -151,6 +173,9 @@ struct Track: Codable, FetchableRecord, MutablePersistableRecord, Hashable, Iden
     var albumArtist: String?
     var album: String?
     var composer: String?
+    var artistSort: String?
+    var albumArtistSort: String?
+    var composerSort: String?
     var genre: String?
     var year: Int?
     var trackNumber: Int?
@@ -194,6 +219,9 @@ struct Track: Codable, FetchableRecord, MutablePersistableRecord, Hashable, Iden
         case title, artist
         case albumArtist = "album_artist"
         case album, composer, genre, year
+        case artistSort = "artist_sort"
+        case albumArtistSort = "album_artist_sort"
+        case composerSort = "composer_sort"
         case trackNumber = "track_number"
         case discNumber = "disc_number"
         case duration

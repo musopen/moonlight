@@ -71,16 +71,7 @@ struct ArtistsView: View {
 
     private func loadArtists() async {
         artists = (try? appState.db.read { db in
-            try Artist.fetchAll(db, sql: """
-                SELECT artists.*
-                FROM artists
-                WHERE EXISTS (
-                    SELECT 1 FROM tracks
-                    WHERE tracks.artist_id = artists.id
-                      AND \(LibraryTrackQuery.catalogPredicate(tableAlias: "tracks"))
-                )
-                ORDER BY artists.name
-            """)
+            try LibraryBrowseQuery.artists(in: db)
         }) ?? []
     }
 }

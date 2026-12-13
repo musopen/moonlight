@@ -29,6 +29,9 @@ final class DatabaseManager: @unchecked Sendable {
         var config = Configuration()
         config.label = "org.musopen.moonlight"
         config.prepareDatabase { db in
+            db.add(collation: DatabaseCollation("libraryName") { lhs, rhs in
+                lhs.compare(rhs, options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+            })
             // journal_mode cannot be changed inside a transaction — set it below
             try db.execute(sql: "PRAGMA foreign_keys = ON")
             try db.execute(sql: "PRAGMA synchronous = NORMAL")

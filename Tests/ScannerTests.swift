@@ -7,6 +7,37 @@ import XCTest
 
 final class ScannerTests: XCTestCase {
 
+    func testScanReadsSortTagsAndClearsRemovedTagsOnRebuild() async throws {
+        for ext in ["mp3", "m4a", "flac"] {
+            try await checkSortTags(ext: ext)
+        }
+    }
+
+    private func checkSortTags(ext: String) async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let db = makeTemporaryDatabase()
+        let fixture = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "rewrite-fixture", withExtension: ext))
+        let file = root.appendingPathComponent("sort").appendingPathExtension(ext)
+        try FileManager.default.copyItem(at: fixture, to: file)
+        let tags = ["ARTISTSORT": "Romero, Ángel", "ALBUMARTISTSORT": "Romeros, The",
+                    "COMPOSERSORT": "Chopin, Frédéric"]
+        XCTAssertTrue(TagLibBridge.updateProperties(file.path, setting: tags, removing: []))
+        let scanner = LibraryScanner(db: db)
+        _ = await scanner.scan(folderURL: root, mode: .fullRebuild, trigger: .manual) { _ in }
+        let track = try XCTUnwrap(db.read { try Track.fetchOne($0) })
+        XCTAssertEqual(track.artistSort, tags["ARTISTSORT"])
+        XCTAssertEqual(track.albumArtistSort, tags["ALBUMARTISTSORT"])
+        XCTAssertEqual(track.composerSort, tags["COMPOSERSORT"])
+
+        XCTAssertTrue(TagLibBridge.updateProperties(file.path, setting: [:], removing: Array(tags.keys)))
+        _ = await scanner.scan(folderURL: root, mode: .fullRebuild, trigger: .manual) { _ in }
+        let rebuilt = try XCTUnwrap(db.read { try Track.fetchOne($0) })
+        XCTAssertNil(rebuilt.artistSort)
+        XCTAssertNil(rebuilt.albumArtistSort)
+        XCTAssertNil(rebuilt.composerSort)
+    }
+
     func testMetadataParserEmptyWaveIXML() throws {
         try withParserFixture(waveFixture(ixml: Data()), extension: "wav") { url in
             let file = WaveFileC(path: url.path)

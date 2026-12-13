@@ -66,3 +66,78 @@ stay saved and appear in the existing unavailable-stations section. They can be
 removed by the user, or return automatically when a future catalog restores a
 verified stream for the same identity. No favorite is silently redirected to a
 known wrong station merely to eliminate a shared URL.
+
+## Classical filter review, December 13, 2026
+
+The initial review removed five of 309 entries from Classical. Three had
+incorrect feeds and returned after verification, leaving 307 stations.
+Klassik Radio Healing and Klassik Xmas remain in general search only.
+
+| Listing | Evidence from the selected feed |
+| --- | --- |
+| Klassik Radio Healing | The stream identifies as Healing Spirits and played Snatam Kaur. The [station listing](https://radiojox.com/station/klassik-radio-healing/) describes ambient and new age programming. |
+| Klassik Xmas | Despite the seasonal description, the [last ten songs](https://api.laut.fm/station/klassik-xmas/last_songs) included David Guetta, Ozzy Osbourne and Kim Wilde. The live feed also reported Aerosmith and YUNGBLUD. |
+| WFCR 88.5 | The stream reported 88.5 NEPM and News. The [NEPM player](https://www.nepm.org/schedules) uses WFCR-HD.mp3 for Classical NEPM and WFCR.mp3 for the main feed. |
+| Wisconsin Public Radio, 24 Hour Classical | The selected wpr-ideas-mp3-64 feed identified itself as WPR News Network. |
+| WSCL 89.5 FM Classical Delmarva | The selected endpoint is WESMFM. The [broadcaster's player](https://www.delmarvapublicmedia.org/programming-notes) assigns that stream to jazz, blues and NPR news, with WSCLFM for classical. |
+
+Recheck these entries when the streams or programming change. Mixed services
+with documented classical programming remain eligible. A generic Talk tag
+alone is insufficient to exclude a station.
+
+### Restored music feeds
+
+The [verified replacements](classical-streams.csv) played for more than
+15 seconds each in AVFoundation. The MP3 bitrates below were measured
+from the streams.
+
+- Classical NEPM uses WFCR-HD at 320 kbps.
+- WSCL Classical Delmarva uses the broadcaster’s WSCLFM redirect at
+  56 kbps. Its ICY genre says Talk, but its stream name is WSCL-FM and
+  the broadcaster maps this URL to Classical Delmarva.
+- [WPR Music](https://www.wpr.org/new/wpr-music) identifies as WPR Music
+  Network at 128 kbps. Its schedule also includes jazz, world and folk
+  programs, so the listing no longer promises 24-hour classical music.
+
+Two older listings for WSCL and WPR Music now resolve through channel
+aliases. Old names remain searchable. All 44,726 stream identities remain
+available for favorite migration. Neither the WESM nor the WPR News feed
+is eligible as an alternate for these stations.
+
+### Playback and quality review of all 307 listings
+
+The [playback review](classical-playback.csv) records one row per original
+listing. The final Classical category contains **288 stations**. Each selected
+URL passed a muted AVFoundation playback check of at least five seconds.
+These are startup samples from one connection, not uptime guarantees.
+
+We tested the URL the Mac app selects, including its preference for HTTPS.
+298 initial checks passed. After longer retries, Radio Classique, Pure Mozart
+and Rai Radio Classica played. The Rai HLS timeline started at a nonzero
+offset, so we measured elapsed playback separately. Onic passed the short
+check but repeatedly stopped near six seconds in longer tests.
+
+- Seven URLs changed. KMFA moved to its [current player feed](https://www.kmfa.org/player/?playerID=3805).
+  Discover Classical, WRR and WUOL moved to higher bitrate stereo streams.
+  WXXI moved from 64 kbps MP3 to HE-AAC. Radio Classique and Pure Mozart
+  now use verified HTTPS links.
+- Five duplicate listings became aliases. The expired New Classical FM
+  session link resolves to CFMZ. Two Colorado listings, Maine and ICI
+  Musique Classique resolve to better existing feeds. Old station UUIDs
+  still resolve for favorite migration.
+- Fourteen entries remain outside Classical but searchable. Four had only
+  56 or 64 kbps MP3 feeds (WSCL, KDAQ-HD2, WKMS and Classical Radio
+  International). Seven had repeated playback or access failures (CJSQ,
+  MadMix, EBS, Hotmix, Onic, Australian Digital Radio Network Classical
+  and Only Mozart). Three Classical California streams (Americana and both
+  Nuestra Música editions) advanced in AVFoundation but produced repeated
+  AAC decoding errors in independent samples. Recheck these before restoring.
+- KPBS Classical's selected AAC feed measured about 128 kbps despite its
+  56 kbps catalog entry and 256 kbps name. We corrected the label and rate.
+
+The CSV's probe columns describe the original feed and may be empty when
+the decoder could not measure it. The playback duration is the longest
+successful sample of the final URL, including the destination for aliases.
+The original URL is represented by its SHA-256 digest to avoid publishing
+temporary session parameters. Recheck changed endpoints before applying
+old decisions. HE-AAC stereo feeds were evaluated separately from MP3.

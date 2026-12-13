@@ -54,6 +54,30 @@ classical music free and accessible.
 
 Supported formats: MP3, AAC/M4A (including ALAC), FLAC, WAV and AIFF.
 
+## Browsing and importing on Mac
+
+Use the Grid or List switch in Albums to change the layout. Moonlight remembers
+your choice. Artists and Composers keep the spelling shown in your tags. To
+file Frédéric Chopin under C, for example, set Sort Composer to
+`Chopin, Frédéric`. Artists uses Sort Album Artist for album artists and
+Sort Artist for track artists. Use **File → Full Rebuild Library** once to
+read sort tags from previously scanned files.
+
+### Import an Apple Music playlist
+
+1. Connect the drive containing your music. Choose **File → Add Music Folder…**
+   in Moonlight if the songs are new to your library. Wait for the scan to finish.
+2. Choose **File → Import Playlists…** (Shift-Command-I). Select one or more
+   `.m3u` or `.m3u8` files in that window and click **Review** or press Return.
+   Double-clicking a file in Finder opens its default app, which may be Music.
+3. Check the match counts, expand missing entries or save a report, then click
+   **Import**. You can optionally remove repeats.
+
+Moonlight matches local paths, including `/Volumes/…` and `file://` URLs.
+Relative paths are checked beside the playlist and under your music folders.
+If a path has changed, a unique filename can still match. Missing entries
+are skipped. The playlist does not add audio files or download streams.
+
 ## Requirements
 
 - macOS 14 Sonoma or later

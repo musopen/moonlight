@@ -925,6 +925,7 @@ struct SidebarSectionHeader: View {
                         .frame(width: 18, height: 18)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Import Playlists")
                 .help("Import Playlists…")
             }
             if let onAdd {

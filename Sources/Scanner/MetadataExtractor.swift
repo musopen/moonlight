@@ -20,6 +20,9 @@ struct ExtractedMetadata {
     var albumArtist: String?
     var album: String?
     var composer: String?
+    var artistSort: String?
+    var albumArtistSort: String?
+    var composerSort: String?
     var genre: String?
     var year: Int?
     var trackNumber: Int?
@@ -84,6 +87,9 @@ enum MetadataExtractor {
         meta.albumArtist = normalizedTagValue(tags[.albumArtist])
         meta.album       = normalizedTagValue(tags[.album])
         meta.composer    = normalizedTagValue(tags[.composer])
+        meta.artistSort = normalizedTagValue(tags[.artistSort])
+        meta.albumArtistSort = normalizedTagValue(tags[.albumArtistSort])
+        meta.composerSort = normalizedTagValue(tags[.composerSort])
         meta.genre       = normalizedTagValue(tags[.genre])
         meta.year        = parseYear(tags[.date])
         meta.trackNumber = parseLeadingInteger(tags[.trackNumber])

@@ -81,7 +81,7 @@ final class ReviewedRadioCatalog: @unchecked Sendable {
             arguments.append(genre)
         }
         if minimumBitrate > 0 {
-            filters.append("EXISTS (SELECT 1 FROM streams quality WHERE quality.channel_id=c.id AND quality.bitrate_kbps>=? AND NOT EXISTS (SELECT 1 FROM stream_exclusions e WHERE e.stream_id=quality.id))")
+            filters.append("s.bitrate_kbps>=?")
             arguments.append(minimumBitrate)
         }
         if popularOnly { filters.append("c.is_popular=1") }
@@ -130,7 +130,7 @@ final class ReviewedRadioCatalog: @unchecked Sendable {
 
     private static func fetchRows(_ db: Database, whereSQL: String, arguments: StatementArguments) throws -> [RadioStation] {
         let rows = try Row.fetchAll(db, sql: """
-            SELECT c.*, s.stream_url, s.codec, s.bitrate_kbps, s.stationuuid,
+            SELECT c.*, s.stream_url, s.codec, s.bitrate_kbps, preferred.stationuuid,
                    (SELECT group_concat(stream_url, char(31)) FROM (
                        SELECT alt.stream_url FROM streams alt
                        WHERE alt.channel_id=c.id AND alt.stream_url<>s.stream_url
@@ -138,7 +138,13 @@ final class ReviewedRadioCatalog: @unchecked Sendable {
                        GROUP BY alt.stream_url
                        ORDER BY max(COALESCE(alt.bitrate_kbps,0)) DESC, alt.stream_url
                    )) AS alternate_urls
-            FROM channels c JOIN streams s ON s.channel_id=c.id AND s.is_default=1
+            FROM channels c JOIN streams preferred ON preferred.channel_id=c.id AND preferred.is_default=1
+            JOIN streams s ON s.id=CASE WHEN preferred.stream_url LIKE 'http://%' THEN COALESCE((
+                SELECT secure.id FROM streams secure
+                WHERE secure.channel_id=c.id AND secure.stream_url LIKE 'https://_%'
+                    AND NOT EXISTS (SELECT 1 FROM stream_exclusions e WHERE e.stream_id=secure.id)
+                ORDER BY secure.bitrate_kbps DESC, secure.id LIMIT 1
+            ), preferred.id) ELSE preferred.id END
             WHERE NOT EXISTS (SELECT 1 FROM stream_exclusions e WHERE e.stream_id=s.id) AND \(whereSQL)
             ORDER BY c.is_popular DESC, c.display_name COLLATE NOCASE LIMIT ?
         """, arguments: arguments)

@@ -32,6 +32,7 @@ final class PlaybackController: ObservableObject {
     @Published private(set) var isPlaying: Bool = false
     @Published private(set) var isLoading: Bool = false
     @Published private(set) var playbackError: String?
+    private(set) var failedRadioStation: RadioStation?
     @Published private(set) var unavailableTrackForPlayback: Track?
     @Published private(set) var playbackFolderUnavailable = false
     @Published private(set) var isRecoveringUnavailableFile = false
@@ -99,6 +100,7 @@ final class PlaybackController: ObservableObject {
     }
 
     private func startPlayback(track: Track, in tracks: [Track] = [], shouldIncrementPlayCount: Bool) {
+        failedRadioStation = nil
         playbackError = nil
         unavailableTrackForPlayback = nil
         playbackFolderUnavailable = false
@@ -154,6 +156,7 @@ final class PlaybackController: ObservableObject {
     }
 
     func playRadio(station: RadioStation, streamURL: URL) {
+        failedRadioStation = nil
         playbackError = nil
         unavailableTrackForPlayback = nil
         playbackFolderUnavailable = false
@@ -175,6 +178,7 @@ final class PlaybackController: ObservableObject {
         do {
             try engine.play(url: streamURL, nextURL: nil)
         } catch {
+            failedRadioStation = station
             playbackError = error.localizedDescription
             isPlaying = false
             isLoading = false
@@ -269,6 +273,7 @@ final class PlaybackController: ObservableObject {
     }
 
     func dismissPlaybackError() {
+        failedRadioStation = nil
         playbackError = nil
         unavailableTrackForPlayback = nil
         playbackFolderUnavailable = false
@@ -672,6 +677,7 @@ final class PlaybackController: ObservableObject {
                 self.isPlaying = (state == .playing)
                 self.isLoading = (state == .loading)
                 if case let .error(message) = state {
+                    self.failedRadioStation = self.currentRadioStation
                     self.playbackError = message
                 }
                 if state == .stopped, self.currentTrack != nil, self.hasStartedPlayback {

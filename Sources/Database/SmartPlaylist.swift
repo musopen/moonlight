@@ -99,7 +99,15 @@ enum SmartPlaylistEvaluator {
         let predicate = rule.predicate()
         return try Track.fetchAll(
             db,
-            sql: "SELECT * FROM tracks WHERE merged_into IS NULL AND \(LibraryTrackQuery.catalogPredicate()) AND (\(predicate.sql)) ORDER BY COALESCE(album_artist, artist), album, disc_number, track_number, title",
+            sql: """
+                SELECT * FROM tracks WHERE merged_into IS NULL
+                  AND \(LibraryTrackQuery.catalogPredicate()) AND (\(predicate.sql))
+                ORDER BY COALESCE(
+                    MIN(\(LibraryBrowseQuery.artistSortKey)) OVER (PARTITION BY COALESCE(album_artist, artist)),
+                    album_artist, artist
+                ) COLLATE libraryName,
+                         COALESCE(album_artist, artist), album, disc_number, track_number, title, id
+                """,
             arguments: StatementArguments(predicate.arguments)
         )
     }

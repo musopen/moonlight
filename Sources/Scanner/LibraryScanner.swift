@@ -641,12 +641,12 @@ actor LibraryScanner {
                    document_identifier, volume_uuid,
                    last_seen_at, last_seen_scan_id, file_size, file_modified_at,
                    title, artist, album_artist, album,
-                   composer, genre, year, track_number, disc_number, duration,
+                   composer, artist_sort, album_artist_sort, composer_sort, genre, year, track_number, disc_number, duration,
                    bit_rate, sample_rate, channel_count, format, date_added, artwork_id,
                    artwork_source_url, artwork_source_file_size, artwork_source_modified_at,
                    track_sync_id, physical_file_id, metadata_rev, id_state)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(file_url) DO UPDATE SET
                   folder_id = COALESCE(excluded.folder_id, tracks.folder_id),
                   availability_status = 'available',
@@ -663,6 +663,9 @@ actor LibraryScanner {
                   album_artist = excluded.album_artist,
                   album = excluded.album,
                   composer = excluded.composer,
+                  artist_sort = excluded.artist_sort,
+                  album_artist_sort = excluded.album_artist_sort,
+                  composer_sort = excluded.composer_sort,
                   genre = excluded.genre,
                   year = excluded.year,
                   track_number = excluded.track_number,
@@ -696,6 +699,9 @@ actor LibraryScanner {
                 meta.albumArtist,
                 meta.album,
                 meta.composer,
+                meta.artistSort,
+                meta.albumArtistSort,
+                meta.composerSort,
                 meta.genre,
                 meta.year,
                 meta.trackNumber,

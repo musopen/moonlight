@@ -353,6 +353,14 @@ enum Migrator {
             try db.create(index: "tracks_artist_id", on: "tracks", columns: ["artist_id"], ifNotExists: true)
         }
 
+        migrator.registerMigration("v20_local_sort_tags") { db in
+            try db.alter(table: "tracks") { table in
+                table.add(column: "artist_sort", .text)
+                table.add(column: "album_artist_sort", .text)
+                table.add(column: "composer_sort", .text)
+            }
+        }
+
         try migrator.migrate(writer)
     }
 

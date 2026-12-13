@@ -180,6 +180,7 @@ struct SidebarView: View {
         VStack(spacing: 0) {
             SidebarSectionHeader(
                 title: "Playlists",
+                onImport: { appState.showPlaylistImportPanel() },
                 onAdd: { showingCreatePlaylist = true }
             )
                 .contextMenu {

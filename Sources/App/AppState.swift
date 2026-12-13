@@ -1150,7 +1150,8 @@ final class AppState: ObservableObject {
     func showPlaylistImportPanel() {
         let panel = NSOpenPanel()
         panel.title = "Import Playlists"
-        panel.message = "Choose M3U or M3U8 playlists that reference music already in your library."
+        panel.prompt = "Review"
+        panel.message = "Select M3U or M3U8 files here, then click Review or press Return. You’ll confirm the matching library tracks before importing."
         panel.canChooseDirectories = false
         panel.canChooseFiles = true
         panel.allowsMultipleSelection = true

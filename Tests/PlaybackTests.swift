@@ -167,10 +167,12 @@ final class PlaybackTests: XCTestCase {
         XCTAssertFalse(controller.isLoading)
         XCTAssertFalse(controller.isPlaying)
         XCTAssertEqual(controller.playbackError, "The station could not connect.")
+        XCTAssertEqual(controller.failedRadioStation, station)
 
         model.play(station, using: controller)
         XCTAssertTrue(controller.isLoading)
         XCTAssertNil(controller.playbackError)
+        XCTAssertNil(controller.failedRadioStation)
         XCTAssertEqual(engine.playCallCount, 2)
     }
 
@@ -184,6 +186,11 @@ final class PlaybackTests: XCTestCase {
         XCTAssertFalse(controller.isLoading)
         XCTAssertFalse(controller.isPlaying)
         XCTAssertEqual(controller.playbackError, "Connection failed")
+        XCTAssertEqual(controller.failedRadioStation, station)
+
+        controller.play(track: Track(fileURL: "file:///missing-\(UUID().uuidString).mp3", dateAdded: Date()))
+        XCTAssertNotNil(controller.unavailableTrackForPlayback)
+        XCTAssertNil(controller.failedRadioStation)
     }
 
     func testStalePlayingEventDoesNotClearNewRadioLoadingState() throws {

@@ -139,6 +139,14 @@ actor MobileImportService {
                 let artworkID = try preparedArtwork.map { try ArtworkStore.artworkID(for: $0, sourceURL: reference.rawValue, db: db) }
                 try db.execute(sql: "INSERT INTO logical_tracks (track_sync_id, title, artist, album, album_artist, genre, track_number, disc_number, year, duration_ms, metadata_rev, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(track_sync_id) DO UPDATE SET title=excluded.title, artist=excluded.artist, album=excluded.album, album_artist=excluded.album_artist, genre=excluded.genre, track_number=excluded.track_number, disc_number=excluded.disc_number, year=excluded.year, duration_ms=excluded.duration_ms, metadata_rev=excluded.metadata_rev", arguments: [identity, title, artist, album, albumArtist, properties["GENRE"], integer(properties["TRACKNUMBER"]), integer(properties["DISCNUMBER"]), integer(properties["DATE"] ?? properties["YEAR"]), Int(duration * 1_000), revision, Date()])
                 var track = Track(fileURL: reference.rawValue, fileSize: Int64(resources.fileSize ?? 0), fileModifiedAt: resources.contentModificationDate, title: title, artist: artist, albumArtist: albumArtist, album: album, composer: properties["COMPOSER"], genre: properties["GENRE"], year: integer(properties["DATE"] ?? properties["YEAR"]), trackNumber: integer(properties["TRACKNUMBER"]), discNumber: integer(properties["DISCNUMBER"]), duration: duration, format: ext, dateAdded: Date(), artworkId: artworkID, trackSyncId: identity, physicalFileId: physicalID, metadataRev: revision, audioHash: audioHash, idState: "embedded")
+                func sortTag(_ key: String) -> String? {
+                    guard let value = properties[key]?.trimmingCharacters(in: .whitespacesAndNewlines),
+                          !value.isEmpty else { return nil }
+                    return value.precomposedStringWithCanonicalMapping
+                }
+                track.artistSort = sortTag("ARTISTSORT")
+                track.albumArtistSort = sortTag("ALBUMARTISTSORT")
+                track.composerSort = sortTag("COMPOSERSORT")
                 try track.insert(db)
                 try db.execute(sql: "INSERT INTO physical_files (physical_file_id, track_sync_id, library_root_id, relative_path, file_size, mtime, format, audio_hash, id_state, is_preferred, last_seen_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'embedded', 1, ?)", arguments: [physicalID, identity, ContainerFileRoot.manual.rawValue, relativePath, resources.fileSize, resources.contentModificationDate, ext, audioHash, Date()])
                 try db.execute(sql: "INSERT OR IGNORE INTO track_annotations (track_sync_id) VALUES (?)", arguments: [identity])

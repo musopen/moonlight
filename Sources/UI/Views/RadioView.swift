@@ -685,7 +685,7 @@ private struct RadioStationDetailsView: View {
                 Link("Station website", destination: url)
             }
             if !station.alternateStreamURLs.isEmpty {
-                Text("\(station.alternateStreamURLs.count) healthy alternate stream\(station.alternateStreamURLs.count == 1 ? "" : "s")")
+                Text("\(station.alternateStreamURLs.count) alternate stream\(station.alternateStreamURLs.count == 1 ? "" : "s")")
                     .foregroundStyle(.secondary)
             }
             if let onReportProblem {

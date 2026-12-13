@@ -39,7 +39,7 @@ struct PlaylistImportReviewSheet: View {
             Divider()
             VStack(alignment: .leading, spacing: 8) {
                 Toggle("Remove repeated tracks (keep the first occurrence)", isOn: $removeRepeatedTracks)
-                Text("Only tracks already in this Moonlight library will be imported. Unresolved entries are left out; no guessed matches are made.")
+                Text("Only available library tracks are imported. Moonlight checks paths first, then unique filenames. For missing tracks, connect the drive, add the music folder and try again.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

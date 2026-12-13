@@ -7,6 +7,23 @@ final class ReviewedRadioCatalogTests: XCTestCase {
     private var directory: URL!
     private var catalog: ReviewedRadioCatalog!
 
+    func testHTTPSAlternativeKeepsStationIdentity() throws {
+        let catalog = try ReviewedRadioCatalog()
+        let row = try XCTUnwrap(catalog.read { db in
+            try Row.fetchOne(db, sql: """
+                SELECT d.channel_id, d.stationuuid FROM streams d
+                JOIN streams a ON a.channel_id=d.channel_id
+                WHERE d.is_default=1 AND d.stream_url LIKE 'http://%' AND a.stream_url LIKE 'https://%'
+                AND NOT EXISTS (SELECT 1 FROM stream_exclusions e WHERE e.stream_id=a.id)
+                LIMIT 1
+                """)
+        })
+        let station = try XCTUnwrap(catalog.fetchStation(channelID: row["channel_id"]))
+        XCTAssertEqual(station.stationUUID, row["stationuuid"] as String)
+        XCTAssertEqual(RadioWebURL.validated(station.streamURL)?.scheme?.lowercased(), "https")
+        XCTAssertFalse(station.usesHTTP)
+    }
+
     override func setUpWithError() throws {
         let temporaryRoot = TestTemporaryDirectory.root
         directory = temporaryRoot.appendingPathComponent("ReviewedRadio-\(UUID().uuidString)")
@@ -63,6 +80,64 @@ final class ReviewedRadioCatalogTests: XCTestCase {
         try catalog.read { db in
             XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT count(*) FROM streams WHERE is_default=1"), count)
             XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT count(*) FROM streams WHERE stationuuid IS NULL OR stationuuid=''"), 0)
+        }
+    }
+
+    func testReviewedFeedsStaySearchableOutsideClassical() throws {
+        let classical = try catalog.fetchStations(genre: "classical", limit: 500)
+        for name in ["Klassik Radio Healing", "Klassik Xmas", "Hotmix Classical",
+                     "Onic Classical", "EBS | Classical", "WKMS Classical", "CC - Classical Americana"] {
+            let station = try XCTUnwrap(catalog.fetchStations(search: name).first { $0.name == name }, name)
+            XCTAssertFalse(classical.contains { $0.channelID == station.channelID }, name)
+        }
+        XCTAssertTrue(classical.contains { $0.name == "Klassik Radio - Pure Mozart" })
+        let count = try catalog.read { db in
+            try Int.fetchOne(db, sql: "SELECT CAST(value AS INTEGER) FROM catalog_metadata WHERE key='classical_count'")
+        }
+        XCTAssertEqual(count, classical.count)
+    }
+
+    func testClassicalQualityReviewKeepsFavoritesAndUsesVerifiedFeeds() throws {
+        let classical = try catalog.fetchStations(genre: "classical", limit: 500)
+        XCTAssertFalse(classical.contains { $0.codec == "MP3" && (1...64).contains($0.bitrate) })
+        let wscl = try XCTUnwrap(catalog.fetchStation(channelID: "58e5e287-ec12-46b6-ba7f-78ce5700ff55"))
+        XCTAssertEqual(wscl.streamURL, "https://playerservices.streamtheworld.com/api/livestream-redirect/WSCLFM.mp3")
+        XCTAssertTrue(wscl.alternateStreamURLs.isEmpty)
+        XCTAssertFalse(classical.contains { $0.channelID == wscl.channelID })
+
+        for (oldID, url) in [
+            ("f54cdfbd-f43d-4d7a-a9af-5fbdac6c5975", "https://live.amperwave.net/direct/mzmedia-cfmzfmmp3-ibc2"),
+            ("230546a7-d053-4e9f-82a0-9cf0c22a808b", "https://stream1.cprnetwork.org/2110_256.aac"),
+            ("446b2482-a681-480e-8a0f-1144719953f3", "https://stream1.cprnetwork.org/2110_256.aac")
+        ] {
+            let station = try XCTUnwrap(catalog.fetchStation(channelID: oldID))
+            XCTAssertEqual(station.streamURL, url)
+            XCTAssertTrue(station.alternateStreamURLs.isEmpty)
+            XCTAssertEqual(classical.filter { $0.streamURL == url }.count, 1)
+        }
+        let wxxi = try XCTUnwrap(classical.first { $0.name.hasPrefix("WXXI-FM") })
+        XCTAssertEqual(wxxi.codec, "AAC+")
+        XCTAssertEqual(wxxi.streamURL, "https://playerservices.streamtheworld.com/api/livestream-redirect/WXXIFMAAC.aac")
+    }
+
+    func testRestoredClassicalStationsUseOnlyVerifiedMusicFeeds() throws {
+        let classical = try catalog.fetchStations(genre: "classical", limit: 500)
+        let feeds = [
+            ("Classical NEPM", "34ee8cf7-b125-4486-a686-4780ec3410f1", 320,
+             "https://nepr.streamguys1.com/WFCR-HD.mp3"),
+            ("KMFA Classical", "c036efba-87c6-4911-951c-089fd80e31cd", 128,
+             "https://kmfa-live-a.edge.audiocdn.com/11599_128k.mp3"),
+            ("WPR Music", "3d4cdb05-7975-4f31-9cdb-17dba8bbfe9f", 128,
+             "https://wpr-ice.streamguys1.com/wpr-music-mp3-96")
+        ]
+        for (name, previousID, bitrate, url) in feeds {
+            let station = try XCTUnwrap(catalog.fetchStation(channelID: previousID))
+            XCTAssertTrue(station.name.contains(name))
+            XCTAssertEqual(station.streamURL, url)
+            XCTAssertEqual(station.bitrate, bitrate)
+            XCTAssertTrue(station.alternateStreamURLs.isEmpty)
+            XCTAssertEqual(classical.filter { $0.streamURL == url }.count, 1)
+            XCTAssertEqual(try catalog.fetchStations(search: name).map(\.channelID), [station.channelID])
         }
     }
 

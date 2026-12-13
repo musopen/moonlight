@@ -1,5 +1,6 @@
 import GRDB
 import MediaPlayer
+import SPFKMetadataC
 import UIKit
 import XCTest
 @testable import Moonlight
@@ -35,6 +36,25 @@ final class MobileProductCompletenessTests: XCTestCase {
         database = nil
         try? FileManager.default.removeItem(at: directory)
         directory = nil
+    }
+
+    func testImportKeepsSortTagsSeparateFromDisplayNames() async throws {
+        let fixture = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "duplicate-source", withExtension: "m4a"))
+        let source = directory.appendingPathComponent("sorted.m4a")
+        try FileManager.default.copyItem(at: fixture, to: source)
+        XCTAssertTrue(TagLibBridge.updateProperties(source.path, setting: [
+            "ARTIST": "Ángel Romero", "ARTISTSORT": "Romero, Ángel",
+            "ALBUMARTISTSORT": "Romeros, The", "COMPOSERSORT": "Chopin, Frédéric"
+        ], removing: []))
+        let service = MobileImportService(database: database, writerID: { _ in "TEST-WRITER" })
+        let failures = await service.importFiles([source]) { _ in }
+        XCTAssertTrue(failures.isEmpty, failures.joined(separator: "\n"))
+        let track = try XCTUnwrap(database.read { try Track.fetchOne($0) })
+        containerFiles.append(try XCTUnwrap(ContainerPathResolver.existingURL(forStoredFileURL: track.fileURL)))
+        XCTAssertEqual(track.artist, "Ángel Romero")
+        XCTAssertEqual(track.artistSort, "Romero, Ángel")
+        XCTAssertEqual(track.albumArtistSort, "Romeros, The")
+        XCTAssertEqual(track.composerSort, "Chopin, Frédéric")
     }
 
     func testIndependentUntaggedImportsDoNotInferIdentityFromAudioHash() async throws {

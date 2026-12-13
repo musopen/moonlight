@@ -125,6 +125,7 @@ enum MoonlightHelp {
                 .init("Your files stay yours", body: "Moonlight builds a local index of the music folders you choose. It does not move, rename, or delete audio files when scanning."),
                 .init("Scanning", body: "Moonlight scans a folder when you add it and checks known folders again when the app launches. It also watches for changes and periodically refreshes the library. Use File > Rescan Library for an on-demand incremental scan."),
                 .init("Why Moonlight adds a unique ID to each file", body: "A file path and its ordinary music tags are not a lasting identity. A file can be renamed, moved to another folder or drive, or copied to another device. When Moonlight cannot recognize it as the same track, its ratings, favorites, play counts, and playlist membership can become disconnected.\n\nTo reduce that risk, Moonlight can add its own unique identifier—a Moonlight UUID—to compatible, writable files. When Moonlight sees that UUID after a move, rename, or on another device, it can reconnect the file with its existing library data.\n\nThis does minimally modify the file’s metadata: Moonlight appends only its own ID, in ID3 for MP3 files and equivalent tag fields in other supported formats. It does not change audio, replace your existing tags, or alter metadata unrelated to Moonlight. Files that cannot be safely rewritten are left unchanged.\n\nThis is optional. You can turn it off in Settings > Folders; with the option off, Moonlight does not add IDs to newly scanned files."),
+                .init("Browse albums", body: "In Albums, use the Grid and List buttons in the toolbar to switch between covers and compact rows showing title, artist and year. Moonlight remembers your choice."),
                 .init("How grouping works", body: "Albums, artists, composers, and genres are derived from the tags in your files. Composer is a separate view because artist credit alone is often not enough to navigate classical music."),
                 .init("When a track is missing", body: "Moonlight preserves the track’s database record and personal library data instead of deleting it. See Missing files and recovery for automatic relinking, suggested matches, and manual recovery.", steps: [
                     "Choose File > Rescan Library.",
@@ -149,6 +150,8 @@ enum MoonlightHelp {
             summary: "Build and manage collections without changing your music files.",
             systemImage: "music.note.list",
             sections: [
+                .init("Import M3U or M3U8", body: "Connect the drive containing the songs. If they aren’t in Moonlight yet, choose File → Add Music Folder… and let the scan finish. Choose File → Import Playlists… or click the import arrow beside Playlists. Select the playlist in that window, click Review or press Return, check the matches, then click Import. Double-clicking in Finder opens the default app, which may be Music."),
+                .init("Missing songs", body: "Moonlight checks local paths and file URLs, then looks for a unique filename in your available library tracks. Expand missing entries or save a report before importing. Unmatched entries are skipped."),
                 .init("Add tracks", body: "Drag selected tracks onto a playlist in the sidebar. You can also use track or album actions where available to add music to a playlist."),
                 .init("Manage playlists", body: "Control-click a playlist in the sidebar to rename or delete it. Deleting a playlist never deletes the music files it contains.")
             ]
@@ -160,6 +163,7 @@ enum MoonlightHelp {
             systemImage: "tag",
             sections: [
                 .init("What Moonlight reads", body: "Moonlight reads common audio tags including title, artist, album artist, album, composer, genre, year, disc and track numbers. It also reads embedded artwork where available."),
+                .init("Sort names", body: "Moonlight sorts accented names alongside unaccented names. Sort Artist, Sort Album Artist and Sort Composer tags can change the order without changing the displayed spelling. For example, set Sort Composer to Chopin, Frédéric in a tag editor to file Frédéric Chopin under C. Use File → Full Rebuild Library to read these tags from previously scanned files."),
                 .init("Why metadata matters", body: "Album, artist, composer, and genre views are derived from your tags. Consistent tags make grouping and sorting more accurate, especially in large or classical collections."),
                 .init("Edit tags", body: "Use the track or album editing actions to update supported tags. Moonlight saves the edits back to the audio file, then refreshes the library’s derived views."),
                 .init("Artwork", body: "Artwork is read from your music files when available and shown throughout the library and player. If an album appears without cover art, check that its files have embedded artwork.")

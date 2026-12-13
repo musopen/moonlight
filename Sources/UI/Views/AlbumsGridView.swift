@@ -1,6 +1,6 @@
 // AlbumsGridView.swift
 //
-// The Albums page: a grid of album covers for the whole library. Clicking a cover opens that
+// The Albums page: a cover grid or compact list for the whole library. Clicking a cover opens that
 // album; several albums can be selected (including by dragging a rectangle) to play, shuffle,
 // queue, edit tags or remove together, or dragged onto a playlist. The album tile shared by the
 // Artists and Genres pages is defined here too.
@@ -22,7 +22,11 @@ struct AlbumsGridView: View {
     @State private var marqueeCurrent: CGPoint?
     @State private var pendingPlaybackAlbumId: Int64?
 
-    private let columns = [GridItem(.adaptive(minimum: 160, maximum: 200), spacing: 20)]
+    @AppStorage("albumsCompactList") private var compact = false
+
+    private var columns: [GridItem] {
+        compact ? [GridItem(.flexible())] : [GridItem(.adaptive(minimum: 160, maximum: 200), spacing: 20)]
+    }
 
     private var selectedAlbums: [Album] {
         albums.filter { album in
@@ -37,7 +41,18 @@ struct AlbumsGridView: View {
                 ContentToolbarView(
                     title: "Albums",
                     subtitle: albums.isEmpty ? nil : "\(albums.count.formatted()) albums",
-                    trailing: selectedAlbums.isEmpty ? nil : AnyView(selectedAlbumActions)
+                    trailing: AnyView(HStack {
+                        if !selectedAlbums.isEmpty { selectedAlbumActions }
+                        Picker("Album view", selection: $compact) {
+                            Label("Grid", systemImage: "square.grid.2x2").tag(false)
+                            Label("List", systemImage: "list.bullet").tag(true)
+                        }
+                        .labelsHidden()
+                        .labelStyle(.iconOnly)
+                        .pickerStyle(.segmented)
+                        .frame(width: 94)
+                        .help("Switch between album covers and a compact list")
+                    })
                 )
                 albumGrid
             }
@@ -221,10 +236,11 @@ struct AlbumsGridView: View {
                                 }
                                 .gesture(albumMarqueeGesture)
 
-                            LazyVGrid(columns: columns, spacing: 30) {
+                            LazyVGrid(columns: columns, spacing: compact ? 2 : 30) {
                                 ForEach(albums) { album in
                                     AlbumCard(
                                         album: album,
+                                        compact: compact,
                                         isSelected: album.id.map { selection.contains($0) } ?? false,
                                         isPlaying: isAlbumShowingPlayback(album),
                                         onTap: { handleAlbumTap(album) },
@@ -492,6 +508,7 @@ struct AlbumsGridView: View {
 
 struct AlbumCard: View {
     let album: Album
+    let compact: Bool
     let isSelected: Bool
     let isPlaying: Bool
     let onTap: () -> Void
@@ -505,6 +522,38 @@ struct AlbumCard: View {
     }
 
     var body: some View {
+        if compact {
+            HStack(spacing: 10) {
+                Button(action: onPlay) {
+                    Image(systemName: isPlaying ? "pause.fill" : "play.fill")
+                        .frame(width: 24, height: 28)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(isPlaying ? "Pause \(album.title)" : "Play \(album.title)")
+                Button(action: onTap) {
+                    HStack {
+                        Text(album.title).fontWeight(.medium)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Text(album.displayArtist).foregroundStyle(Color.textSecondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Text(album.year.map(String.init) ?? "").monospacedDigit().frame(width: 48)
+                    }
+                    .lineLimit(1)
+                    .frame(minHeight: 32)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 6)
+            .background(isSelected ? Color.bgSelectedActive : (isHovered ? Color.bgHover : .clear),
+                        in: RoundedRectangle(cornerRadius: 5))
+            .onHover { isHovered = $0 }
+        } else {
+            cover
+        }
+    }
+
+    private var cover: some View {
         VStack(alignment: .leading, spacing: 0) {
             // Artwork with hover overlay
             ZStack(alignment: .bottomTrailing) {

@@ -25,6 +25,20 @@ final class LibraryLayoutTests: XCTestCase {
         XCTAssertEqual(MiniPlayerWindowMetrics.libraryFrame(in: defaults), libraryFrame)
     }
 
+    func testCompactAlbumRowStaysSingleLineAtNarrowWidths() throws {
+        let album = Album(title: String(repeating: "Long Album ", count: 12),
+                          albumArtist: String(repeating: "Ángel Romero ", count: 8), year: 1992)
+        for scheme in [ColorScheme.light, .dark] {
+            let row = AlbumCard(album: album, compact: true, isSelected: true, isPlaying: false,
+                                onTap: {}, onPlay: {})
+                .frame(width: 320)
+                .environment(\.colorScheme, scheme)
+            let image = try XCTUnwrap(ImageRenderer(content: row).cgImage)
+            XCTAssertEqual(image.width, 320)
+            XCTAssertTrue((28...40).contains(image.height))
+        }
+    }
+
     func testCoverFillsSquareWithoutDrawingIntoGridSpacing() throws {
         for size in [NSSize(width: 160, height: 80), NSSize(width: 80, height: 160), NSSize(width: 80, height: 80)] {
             let image = NSImage(size: size, flipped: false) { rect in
