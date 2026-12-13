@@ -139,10 +139,11 @@ private struct MobileTrackRow: View {
     @EnvironmentObject private var playback: MobilePlaybackController
     let track: Track
     let queue: [Track]
+    var queueIndex: Int? = nil
 
     var body: some View {
         HStack(spacing: 12) {
-            Button { playback.play(track, queue: queue) } label: {
+            Button { playback.play(track, queue: queue, startingAt: queueIndex) } label: {
                 Image(systemName: track.isAvailable ? "play.fill" : "icloud")
                     .frame(width: 44, height: 44).background(.quaternary, in: Circle())
             }
@@ -171,7 +172,7 @@ private struct MobileTrackRow: View {
             } label: { Image(systemName: track.isFavorite ? "heart.fill" : "ellipsis.circle").foregroundStyle(track.isFavorite ? .pink : .secondary) }
         }
         .contentShape(Rectangle())
-        .onTapGesture { if track.isAvailable { playback.play(track, queue: queue) } }
+        .onTapGesture { if track.isAvailable { playback.play(track, queue: queue, startingAt: queueIndex) } }
         .accessibilityHint(track.isAvailable ? "Double-tap to play" : "The audio file is not stored on this device")
     }
 }
@@ -204,10 +205,11 @@ private struct MobilePlaylistDetail: View {
     @EnvironmentObject private var library: MobileLibraryModel
     let playlist: Playlist
     private var entries: [PlaylistEntry] { library.entries(in: playlist) }
-    private var tracks: [Track] { entries.map(\.track) }
     var body: some View {
-        List(entries) { entry in
-            MobileTrackRow(track: entry.track, queue: tracks)
+        let rows = entries
+        let tracks = rows.map(\.track)
+        List(Array(rows.enumerated()), id: \.element.id) { index, entry in
+            MobileTrackRow(track: entry.track, queue: tracks, queueIndex: index)
                 .swipeActions {
                     Button("Remove", role: .destructive) { library.remove(entry: entry, from: playlist) }
                 }

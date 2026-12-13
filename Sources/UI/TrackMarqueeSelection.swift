@@ -7,7 +7,7 @@
 import SwiftUI
 
 struct TrackFramePreferenceKey: PreferenceKey {
-    static var defaultValue: [Int64: CGRect] = [:]
+    static let defaultValue: [Int64: CGRect] = [:]
 
     static func reduce(value: inout [Int64: CGRect], nextValue: () -> [Int64: CGRect]) {
         value.merge(nextValue(), uniquingKeysWith: { _, new in new })

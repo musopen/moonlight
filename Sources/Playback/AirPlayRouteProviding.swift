@@ -7,6 +7,7 @@
 import AVFoundation
 import Combine
 
+@MainActor
 protocol AirPlayRouteProviding: AnyObject {
     var airPlayRoutePickerPlayer: AVPlayer { get }
     var externalPlaybackActive: Bool { get }

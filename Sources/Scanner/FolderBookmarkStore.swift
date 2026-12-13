@@ -141,13 +141,17 @@ actor FolderBookmarkStore {
     }
 
     func removeFolder(id: Int64) throws {
-        if let url = accessedFolders.removeValue(forKey: id) {
-            url.stopAccessingSecurityScopedResource()
-        }
         try db.write { db in
             try db.execute(sql: "UPDATE scan_jobs SET folder_id = NULL WHERE folder_id = ?", arguments: [id])
+            try db.execute(sql: """
+                DELETE FROM tagging_jobs WHERE physical_file_id IN (
+                    SELECT pf.physical_file_id FROM physical_files pf
+                    JOIN folders f USING(library_root_id) WHERE f.id = ?
+                )
+                """, arguments: [id])
             try db.execute(sql: "DELETE FROM folders WHERE id = ?", arguments: [id])
         }
+        accessedFolders.removeValue(forKey: id)?.stopAccessingSecurityScopedResource()
     }
 
     private func existingFolderID(for canonicalURL: URL) throws -> Int64? {

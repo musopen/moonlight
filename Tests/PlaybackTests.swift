@@ -285,7 +285,7 @@ final class PlaybackTests: XCTestCase {
         XCTAssertEqual(player.rate, 0)
     }
 
-    func testLargeQueueRefreshPreservesOrderDuplicatesAndUpdatedTracks() throws {
+    func testLargeQueueRefreshPreservesOrderDuplicatesAndUpdatedTracks() async throws {
         let db = makeTemporaryDatabase()
         let controller = PlaybackController(db: db, engine: TestPlaybackEngine(), enableMediaKeyMonitor: false,
                                             fileExists: { _ in true })
@@ -300,6 +300,7 @@ final class PlaybackTests: XCTestCase {
         tracks.append(tracks[0])
         try db.write { try $0.execute(sql: "UPDATE tracks SET title = 'Updated'") }
         controller.play(track: tracks[0], in: tracks)
+        for _ in 0..<200 where controller.queue.last?.title != "Updated" { try await Task.sleep(for: .milliseconds(10)) }
         XCTAssertEqual(controller.queue.map(\.dbId), tracks.map(\.dbId))
         XCTAssertTrue(controller.queue.allSatisfy { $0.title == "Updated" })
     }
@@ -363,7 +364,7 @@ final class PlaybackTests: XCTestCase {
         let track = try XCTUnwrap(insertTracks(count: 1, db: db).first)
         try FileManager.default.removeItem(at: try XCTUnwrap(URL(string: track.fileURL)))
         var requestedTrackId: Int64?
-        controller.unavailableFileRecoveryHandler = { requestedTrackId = $0.dbId }
+        controller.unavailableFileRecoveryHandler = { track, _ in requestedTrackId = track.dbId }
 
         controller.play(track: track)
 
@@ -383,7 +384,8 @@ final class PlaybackTests: XCTestCase {
         let movedURL = oldURL.deletingLastPathComponent().appendingPathComponent("moved-\(UUID().uuidString).flac")
         try Data().write(to: movedURL)
         addTeardownBlock { try? FileManager.default.removeItem(at: movedURL) }
-        controller.unavailableFileRecoveryHandler = { _ in }
+        var request: UUID?
+        controller.unavailableFileRecoveryHandler = { _, id in request = id }
 
         controller.play(track: track)
         try db.write { db in
@@ -392,7 +394,7 @@ final class PlaybackTests: XCTestCase {
                 arguments: [movedURL.absoluteString, track.dbId]
             )
         }
-        controller.completeUnavailableFileRecovery(folderUnavailable: false)
+        controller.completeUnavailableFileRecovery(requestID: try XCTUnwrap(request), folderUnavailable: false)
 
         XCTAssertFalse(controller.isRecoveringUnavailableFile)
         XCTAssertNil(controller.playbackError)
@@ -406,10 +408,11 @@ final class PlaybackTests: XCTestCase {
         let controller = PlaybackController(db: db, engine: engine, enableMediaKeyMonitor: false)
         let track = try XCTUnwrap(insertTracks(count: 1, db: db).first)
         try FileManager.default.removeItem(at: try XCTUnwrap(URL(string: track.fileURL)))
-        controller.unavailableFileRecoveryHandler = { _ in }
+        var request: UUID?
+        controller.unavailableFileRecoveryHandler = { _, id in request = id }
 
         controller.play(track: track)
-        controller.completeUnavailableFileRecovery(folderUnavailable: true)
+        controller.completeUnavailableFileRecovery(requestID: try XCTUnwrap(request), folderUnavailable: true)
 
         XCTAssertFalse(controller.isRecoveringUnavailableFile)
         XCTAssertTrue(controller.playbackFolderUnavailable)
@@ -778,7 +781,7 @@ final class PlaybackTests: XCTestCase {
 
     private func insertTracks(count: Int, db: DatabaseManager) throws -> [Track] {
         try (0..<count).map { index in
-            let url = URL(fileURLWithPath: "/tmp/moonlight-gapless-\(UUID().uuidString)-\(index).flac")
+            let url = TestTemporaryDirectory.root.appendingPathComponent("moonlight-gapless-\(UUID().uuidString)-\(index).flac")
             try Data().write(to: url)
             addTeardownBlock { try? FileManager.default.removeItem(at: url) }
             var track = Track(
@@ -801,7 +804,7 @@ final class PlaybackTests: XCTestCase {
         let albumId = try XCTUnwrap(album.id)
 
         return try (0..<count).map { index in
-            let url = URL(fileURLWithPath: "/tmp/moonlight-restore-\(UUID().uuidString)-\(index).flac")
+            let url = TestTemporaryDirectory.root.appendingPathComponent("moonlight-restore-\(UUID().uuidString)-\(index).flac")
             try Data().write(to: url)
             addTeardownBlock { try? FileManager.default.removeItem(at: url) }
             var track = Track(
@@ -975,5 +978,144 @@ private final class TestRouteVolumeController: RouteVolumeControlling {
 
     func emitRouteChange() {
         routeChangeSubject.send(())
+    }
+}
+
+extension PlaybackTests {
+    func testSelectingRepeatedEntrySurvivesShuffleAndInsertion() throws {
+        let db = makeTemporaryDatabase()
+        let controller = PlaybackController(db: db, engine: TestPlaybackEngine(), enableMediaKeyMonitor: false)
+        let tracks = try insertTracks(count: 3, db: db)
+        controller.play(track: tracks[0], in: [tracks[0], tracks[1], tracks[0], tracks[2]], startingAt: 2)
+        controller.toggleShuffle()
+        XCTAssertEqual(controller.originalIndex, 2)
+        controller.playNext(tracks: [tracks[1]])
+        controller.toggleShuffle()
+        XCTAssertEqual(controller.currentIndex, 2)
+        controller.skipNext()
+        XCTAssertEqual(controller.currentIndex, 3)
+        controller.skipToPreviousTrack()
+        XCTAssertEqual(controller.currentIndex, 2)
+        controller.playQueueItem(at: 0)
+        XCTAssertEqual(controller.currentIndex, 0)
+    }
+
+    func testOnlyLatestMissingFileRequestCanFinishRecovery() throws {
+        let db = makeTemporaryDatabase()
+        let tracks = try insertTracks(count: 2, db: db)
+        var available = false
+        let controller = PlaybackController(db: db, engine: TestPlaybackEngine(), enableMediaKeyMonitor: false,
+                                            fileExists: { _ in available })
+        var requests: [UUID] = []
+        controller.unavailableFileRecoveryHandler = { _, id in requests.append(id) }
+        controller.play(track: tracks[0])
+        controller.play(track: tracks[1])
+        let first = try XCTUnwrap(requests.first)
+        let latest = try XCTUnwrap(requests.last)
+        XCTAssertNotEqual(first, latest)
+        controller.completeUnavailableFileRecovery(requestID: first, folderUnavailable: true)
+        XCTAssertNil(controller.playbackError)
+        XCTAssertTrue(controller.isRecoveringUnavailableFile)
+        available = true
+        controller.completeUnavailableFileRecovery(requestID: latest, folderUnavailable: false)
+        XCTAssertEqual(controller.currentTrack?.dbId, tracks[1].dbId)
+    }
+
+    func testBufferingAndResumeOnlyCountOnePlay() throws {
+        let db = makeTemporaryDatabase()
+        let engine = TestPlaybackEngine()
+        let controller = PlaybackController(db: db, engine: engine, enableMediaKeyMonitor: false)
+        let track = try XCTUnwrap(insertTracks(count: 1, db: db).first)
+        engine.playState = .loading
+        controller.play(track: track)
+        XCTAssertEqual(try playCount(for: track, db: db), 0)
+        engine.setState(.playing)
+        drainMainRunLoop()
+        engine.setState(.loading)
+        drainMainRunLoop()
+        engine.setState(.playing)
+        controller.pausePlayback()
+        controller.resumePlayback()
+        drainMainRunLoop()
+        XCTAssertEqual(try playCount(for: track, db: db), 1)
+    }
+
+    func testNextPreservesRepeatedTrackPositions() throws {
+        let db = makeTemporaryDatabase()
+        let engine = TestPlaybackEngine()
+        let c = PlaybackController(db: db, engine: engine, enableMediaKeyMonitor: false)
+        let t = try insertTracks(count: 3, db: db)
+        c.play(track: t[0], in: [t[0],t[1],t[0],t[2]])
+        c.skipNext()
+        c.skipNext()
+        XCTAssertEqual(c.currentIndex, 2)
+        c.skipNext()
+        XCTAssertEqual(c.currentTrack?.dbId, t[2].dbId)
+    }
+    func testGaplessTransitionPreservesRepeatedTrackPositions() throws {
+        let db = makeTemporaryDatabase()
+        let engine = TestPlaybackEngine()
+        let c = PlaybackController(db: db, engine: engine, enableMediaKeyMonitor: false)
+        let t = try insertTracks(count: 3, db: db)
+        c.play(track: t[0], in: [t[0],t[1],t[0],t[2]])
+        engine.simulatePreparedItemTransition()
+        drainMainRunLoop()
+        engine.simulatePreparedItemTransition()
+        drainMainRunLoop()
+        XCTAssertEqual(c.currentIndex, 2)
+        XCTAssertEqual(engine.preparedNextURL?.absoluteString, t[2].fileURL)
+    }
+    func testDelayedRecoveryCannotReplaceNewerSelection() throws {
+        let db = makeTemporaryDatabase()
+        let engine = TestPlaybackEngine()
+        let t = try insertTracks(count: 2, db: db)
+        var recovered = false
+        let c = PlaybackController(db: db, engine: engine, enableMediaKeyMonitor: false, fileExists: { recovered || $0.absoluteString != t[0].fileURL })
+        var request: UUID?
+        c.unavailableFileRecoveryHandler = { _, id in request = id }
+        c.play(track: t[0], in: t)
+        XCTAssertTrue(c.isRecoveringUnavailableFile)
+        c.play(track: t[1], in: t)
+        XCTAssertEqual(c.currentTrack?.dbId, t[1].dbId)
+        recovered = true
+        c.completeUnavailableFileRecovery(requestID: try XCTUnwrap(request), folderUnavailable: false)
+        XCTAssertEqual(c.currentTrack?.dbId, t[1].dbId)
+    }
+    func testFailedLoadDoesNotCountAsPlay() throws {
+        let db = makeTemporaryDatabase()
+        let engine = TestPlaybackEngine()
+        engine.playState = .loading
+        let c = PlaybackController(db: db, engine: engine, enableMediaKeyMonitor: false)
+        let t = try insertTracks(count: 1, db: db)
+        c.play(track: t[0], in: t)
+        engine.setState(.error("decode failed"))
+        drainMainRunLoop()
+        XCTAssertEqual(try playCount(for: t[0], db: db), 0)
+    }
+}
+
+extension PlaybackTests {
+    func testSkipLatencyWithLargeQueues() throws {
+        let db = makeTemporaryDatabase()
+        let engine = TestPlaybackEngine()
+        let c = PlaybackController(db: db, engine: engine, enableMediaKeyMonitor: false, fileExists: { _ in true })
+        let tracks = try db.write { db in
+            try (0..<10000).map { i in
+                var track = Track(fileURL: "file:///test/\(i).flac", title: "Track \(i)", artist: "Test Artist", album: "Test Album", duration: 180, dateAdded: Date())
+                try track.insert(db)
+                return track
+            }
+        }
+        for size in [100, 10000] {
+            let items = Array(tracks.prefix(size))
+            c.play(track: items[0], in: items)
+            for _ in 0..<4 {
+                let time = ProcessInfo.processInfo.systemUptime
+                engine.willPlay = { print("QueueTiming size=\(size) before engine ms=\((ProcessInfo.processInfo.systemUptime - time) * 1000)") }
+                c.skipNext()
+                engine.willPlay = nil
+            }
+            XCTAssertEqual(c.currentIndex, 4)
+        }
     }
 }

@@ -47,13 +47,13 @@ enum ContactServiceError: LocalizedError, Equatable {
     }
 }
 
-protocol ContactHTTPTransport: AnyObject {
+protocol ContactHTTPTransport: AnyObject, Sendable {
     func data(for request: URLRequest) async throws -> (Data, URLResponse)
 }
 
 extension URLSession: ContactHTTPTransport {}
 
-final class ContactService {
+final class ContactService: Sendable {
     /// Set per build via Config/Feedback.xcconfig (official value in gitignored Feedback.local.xcconfig);
     /// nil, which disables the form, unless an https URL is configured.
     static let configuredEndpoint: URL? = {

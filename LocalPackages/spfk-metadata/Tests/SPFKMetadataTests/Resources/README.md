@@ -1,2 +1,1 @@
-
-Resources are currently located in SPFKTesting
+The external.flac fixture contains 100 ms of silent mono audio encoded by FFmpeg at 48 kHz. Its BEXT and iXML APPLICATION blocks were assembled independently of the metadata bridge. The invalid-chunk-size.wav fixture contains 100 ms of silent stereo PCM at 44.1 kHz. Its RIFF length ends before the data chunk. Other files come from SPFKTesting.

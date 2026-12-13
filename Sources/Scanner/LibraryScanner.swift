@@ -60,7 +60,7 @@ actor LibraryScanner {
         )
 
         guard let urls = enumerateAudioFiles(in: folderURL) else {
-            let message = "Could not completely enumerate library folder"
+            let message = Task.isCancelled ? "Scan cancelled" : "Could not completely enumerate library folder"
             summary.failureMessage = message
             markScanFailed(jobId: scanJobId, message: message, summary: summary)
             return summary
@@ -86,6 +86,7 @@ actor LibraryScanner {
                     }
                 }
 
+                guard !Task.isCancelled else { break }
                 inFlight += 1
                 group.addTask {
                     await Self.scanFile(
@@ -292,29 +293,30 @@ actor LibraryScanner {
         }
 
         do {
-            try await withThrowingTaskGroup(of: Void.self) { inner in
-                inner.addTask {
-                    let meta = try await MetadataExtractor.extract(from: url)
-                    try Self.upsertTrack(
-                        url: url,
-                        meta: meta,
-                        attrs: attrs,
-                        identity: identity,
-                        folderId: folderId,
-                        jobId: jobId,
-                        embeddedTrackSyncID: embeddedTrackSyncID,
-                        db: db
-                    )
-                }
-                inner.addTask {
+            let meta = try await withThrowingTaskGroup(of: ExtractedMetadata.self) { group in
+                group.addTask { try await MetadataExtractor.extract(from: url) }
+                group.addTask {
                     try await Task.sleep(for: .seconds(30))
                     throw CancellationError()
                 }
-                try await inner.next()
-                inner.cancelAll()
+                defer { group.cancelAll() }
+                guard let result = try await group.next() else { throw CancellationError() }
+                return result
             }
+            try Task.checkCancellation()
+            try Self.upsertTrack(
+                url: url,
+                meta: meta,
+                attrs: attrs,
+                identity: identity,
+                folderId: folderId,
+                jobId: jobId,
+                embeddedTrackSyncID: embeddedTrackSyncID,
+                db: db
+            )
             return observation.didReconnect ? .relinked : .processed
         } catch {
+            if Task.isCancelled { return .skipped }
             if let jobId {
                 let reason: String
                 let category: String
@@ -595,9 +597,9 @@ actor LibraryScanner {
             let now = Date()
             let deviceID = try SyncDeviceIdentity.id(in: db)
             let existing = try Row.fetchOne(db, sql: "SELECT id, track_sync_id, physical_file_id, title, artist, album, album_artist, genre, track_number, disc_number, year FROM tracks WHERE file_url = ?", arguments: [url.absoluteString])
-            var trackSyncID: String = embeddedTrackSyncID ?? (existing?["track_sync_id"] as String?) ?? UUID().uuidString.uppercased()
+            let trackSyncID: String = embeddedTrackSyncID ?? (existing?["track_sync_id"] as String?) ?? UUID().uuidString.uppercased()
             var physicalFileID = try localPhysicalIdentity(replacing: existing?["physical_file_id"], in: db)
-            var idState = embeddedTrackSyncID == nil ? PortableIdentityState.absent.rawValue : PortableIdentityState.embedded.rawValue
+            let idState = embeddedTrackSyncID == nil ? PortableIdentityState.absent.rawValue : PortableIdentityState.embedded.rawValue
 
             // A tagged move reconnects the previous compatibility row. Multiple
             // physical copies remain separate rows sharing the same logical UUID.
@@ -922,11 +924,13 @@ actor LibraryScanner {
             }
         ) else { return nil }
 
-        let urls = (enumerator.allObjects as? [URL] ?? []).filter {
-            guard MetadataExtractor.supportedExtensions.contains($0.pathExtension.lowercased()),
-                  let values = try? $0.resourceValues(forKeys: [.isRegularFileKey]),
-                  values.isRegularFile == true else { return false }
-            return true
+        var urls: [URL] = []
+        for case let url as URL in enumerator {
+            guard !Task.isCancelled else { return nil }
+            guard MetadataExtractor.supportedExtensions.contains(url.pathExtension.lowercased()),
+                  let values = try? url.resourceValues(forKeys: [.isRegularFileKey]),
+                  values.isRegularFile == true else { continue }
+            urls.append(url)
         }
         return encounteredError ? nil : urls
     }

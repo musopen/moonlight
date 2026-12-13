@@ -86,24 +86,22 @@ enum MobileLibraryMaintenance {
 
     static func delete(track: Track, in database: DatabaseManager) throws {
         guard let trackID = track.dbId else { return }
-        let fileURL = ContainerPathResolver.existingURL(forStoredFileURL: track.fileURL)
         try database.write { db in
-            let memberships = try Int64.fetchAll(db, sql: "SELECT id FROM playlist_tracks WHERE track_id=? AND deleted_at IS NULL", arguments: [trackID])
-            let grouped = Dictionary(grouping: memberships) { membershipID in
-                (try? Int64.fetchOne(db, sql: "SELECT playlist_id FROM playlist_tracks WHERE id=?", arguments: [membershipID])) ?? -1
-            }
-            for (playlistID, entryIDs) in grouped where playlistID >= 0 {
-                try PlaylistEntry.softDelete(entryIDs: entryIDs, inPlaylist: playlistID, in: db)
-            }
-            try db.execute(sql: "DELETE FROM physical_files WHERE physical_file_id=?", arguments: [track.physicalFileId])
+            guard let stored = try Track.fetchOne(db, key: trackID), stored.isAvailable,
+                  stored.physicalFileId == track.physicalFileId else { return }
+            // Keep the track and every playlist reference for sync and reimport.
+            try db.execute(sql: "DELETE FROM physical_files WHERE physical_file_id=?", arguments: [stored.physicalFileId])
             try db.execute(sql: """
                 UPDATE tracks
                 SET availability_status='deleted', missing_since=?, file_size=NULL,
                     file_url='moonlight-deleted://' || physical_file_id
                 WHERE id=?
             """, arguments: [Date(), trackID])
+            // A failed file removal must roll back the library changes.
+            if let url = ContainerPathResolver.existingURL(forStoredFileURL: stored.fileURL) {
+                try FileManager.default.removeItem(at: url)
+            }
         }
-        if let fileURL { try FileManager.default.removeItem(at: fileURL) }
     }
 }
 
@@ -118,6 +116,7 @@ final class MobileLibraryModel: ObservableObject {
         didSet { restartTracksObservation(); search(lastSearchText) }
     }
     @Published var importProgress: String?
+    private var latestImport: UUID?
     @Published var presentedError: String?
 
     let database: DatabaseManager
@@ -136,6 +135,7 @@ final class MobileLibraryModel: ObservableObject {
         self.cloudSync = CloudKitSyncCoordinator(manager: database)
         self.playback = MobilePlaybackController()
         self.importService = MobileImportService(database: database)
+        playback.didFailActivation = { [weak self] message in self?.presentedError = message }
         playback.didBeginTrack = { [weak self] track in self?.recordPlay(track) }
         playback.didFailTrack = { [weak self] track, message in self?.handlePlaybackFailure(track, message: message) }
         playback.artworkDataProvider = { [weak database] track in
@@ -151,7 +151,7 @@ final class MobileLibraryModel: ObservableObject {
         }
     }
 
-    deinit {
+    isolated deinit {
         tracksObservation?.cancel()
         playlistsObservation?.cancel()
         searchTask?.cancel()
@@ -173,16 +173,23 @@ final class MobileLibraryModel: ObservableObject {
 
     func importFiles(_ urls: [URL]) {
         let importService = self.importService
+        guard !urls.isEmpty else { return }
+        let batch = UUID()
+        latestImport = batch
         Task {
             importProgress = "Importing 1 of \(urls.count)…"
             let failures = await MobileBackgroundWork.run {
                 await importService.importFiles(urls) { progress in
-                    Task { @MainActor [weak self] in
-                        self?.importProgress = "Importing \(min(progress.completed + 1, progress.total)) of \(progress.total)…"
+                    Task { @MainActor in
+                        guard self.latestImport == batch else { return }
+                        self.importProgress = "Importing \(min(progress.completed + 1, progress.total)) of \(progress.total)…"
                     }
                 }
             }
-            importProgress = nil
+            if latestImport == batch {
+                latestImport = nil
+                importProgress = nil
+            }
             if !failures.isEmpty { presentedError = failures.joined(separator: "\n") }
             refreshStorageUsage()
         }
@@ -338,7 +345,7 @@ final class MobileLibraryModel: ObservableObject {
     private func observeLibrary() {
         restartTracksObservation()
 
-        playlistsObservation = ValueObservation.tracking { db in
+        playlistsObservation = ValueObservation.tracking { @Sendable db in
             try Playlist.filter(Column("deleted_at") == nil).order(Column("name").collating(.localizedCaseInsensitiveCompare)).fetchAll(db)
         }.start(in: database.dbQueue, scheduling: .async(onQueue: .main), onError: { [weak self] error in
             self?.presentedError = error.localizedDescription
@@ -349,7 +356,7 @@ final class MobileLibraryModel: ObservableObject {
         tracksObservation?.cancel()
         let requestedLimit = pageLimit + 1
         let onDeviceOnly = showOnDeviceOnly
-        tracksObservation = ValueObservation.tracking { db in
+        tracksObservation = ValueObservation.tracking { @Sendable db in
             try MobileLibraryQuery.fetchPage(limit: requestedLimit, onDeviceOnly: onDeviceOnly, in: db)
         }.start(in: database.dbQueue, scheduling: .async(onQueue: .main), onError: { [weak self] error in
             self?.presentedError = error.localizedDescription

@@ -36,7 +36,8 @@ let package = Package(
                 .product(name: "SPFKAudioBase", package: "spfk-audio-base"),
                 .product(name: "SPFKMetadataBase", package: "spfk-metadata-base"),
                 .product(name: "SPFKUtils", package: "spfk-utils"),
-            ]
+            ],
+            exclude: ["Definitions/README"]
         ),
         .target(
             name: "SPFKMetadataC",
@@ -62,10 +63,8 @@ let package = Package(
                 .targetItem(name: "SPFKMetadataC", condition: nil),
                 .product(name: "SPFKTesting", package: "spfk-testing"),
             ],
-            swiftSettings: [
-                .swiftLanguageMode(.v5),
-                .unsafeFlags(["-strict-concurrency=complete"]),
-            ],
+            exclude: ["Resources/README.md"],
+            resources: [.copy("Resources/external.flac"), .copy("Resources/invalid-chunk-size.wav")]
         ),
     ],
     cxxLanguageStandard: .cxx20

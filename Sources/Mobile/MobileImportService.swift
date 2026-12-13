@@ -90,8 +90,8 @@ actor MobileImportService {
         defer { if accessed { source.stopAccessingSecurityScopedResource() } }
 
         let musicDirectory = try ContainerPathResolver.directory(for: .manual)
-        let destination = uniqueDestination(for: source.lastPathComponent, in: musicDirectory)
         var staged = musicDirectory.appendingPathComponent(".import-\(UUID().uuidString)-\(source.lastPathComponent)")
+        var installedDestination: URL?
         do {
             try coordinatedCopy(from: source, to: staged)
             var excluded = URLResourceValues()
@@ -99,7 +99,7 @@ actor MobileImportService {
             try staged.setResourceValues(excluded)
 
             let existingIdentity = PortableIdentityTag.read(from: staged)
-            let audioHash = try AudioEssenceHasher.hash(url: staged)
+            let audioHash = try await AudioEssenceHasher.hash(url: staged)
             let duplicateCount = try database.read { db in
                 if let existingIdentity {
                     return try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM tracks WHERE track_sync_id=? AND availability_status='available'", arguments: [existingIdentity]) ?? 0
@@ -116,7 +116,10 @@ actor MobileImportService {
                 try await tagger.tag(url: staged, identity: identity, expectedSize: Int64(values.fileSize ?? 0), expectedMtime: values.contentModificationDate)
             }
 
+            // Choose after tagging, with no suspension between naming and installation.
+            let destination = uniqueDestination(for: source.lastPathComponent, in: musicDirectory)
             try FileManager.default.moveItem(at: staged, to: destination)
+            installedDestination = destination
             let properties = normalizedProperties(TagLibBridge.getProperties(destination.path) as? [String: String] ?? [:])
             let asset = AVURLAsset(url: destination)
             let duration = try await asset.load(.duration).seconds
@@ -147,14 +150,29 @@ actor MobileImportService {
                 track.artistSort = sortTag("ARTISTSORT")
                 track.albumArtistSort = sortTag("ALBUMARTISTSORT")
                 track.composerSort = sortTag("COMPOSERSORT")
-                try track.insert(db)
+                if let previous = try Track.fetchOne(db, sql: """
+                    SELECT * FROM tracks WHERE track_sync_id=? AND availability_status='deleted' LIMIT 1
+                    """, arguments: [identity]) {
+                    track.dbId = previous.dbId
+                    track.dateAdded = previous.dateAdded
+                    track.rating = previous.rating
+                    track.ratingRev = previous.ratingRev
+                    track.isFavorite = previous.isFavorite
+                    track.favoriteRev = previous.favoriteRev
+                    track.playCount = previous.playCount
+                    track.lastPlayedAt = previous.lastPlayedAt
+                    track.isPromoted = previous.isPromoted
+                    try track.update(db)
+                } else {
+                    try track.insert(db)
+                }
                 try db.execute(sql: "INSERT INTO physical_files (physical_file_id, track_sync_id, library_root_id, relative_path, file_size, mtime, format, audio_hash, id_state, is_preferred, last_seen_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'embedded', 1, ?)", arguments: [physicalID, identity, ContainerFileRoot.manual.rawValue, relativePath, resources.fileSize, resources.contentModificationDate, ext, audioHash, Date()])
                 try db.execute(sql: "INSERT OR IGNORE INTO track_annotations (track_sync_id) VALUES (?)", arguments: [identity])
                 try SyncEligibility.verifyFile(destination, physicalFileID: physicalID, in: db)
             }
         } catch {
             try? FileManager.default.removeItem(at: staged)
-            try? FileManager.default.removeItem(at: destination)
+            if let installedDestination { try? FileManager.default.removeItem(at: installedDestination) }
             throw error
         }
     }

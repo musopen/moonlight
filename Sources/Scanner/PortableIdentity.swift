@@ -124,12 +124,12 @@ enum PortableIdentityFilesystemPolicy {
 }
 
 enum AudioEssenceHasher {
-    static func hash(url: URL) throws -> String {
+    static func hash(url: URL) async throws -> String {
         switch url.pathExtension.lowercased() {
         case "mp3": return try hashMP3(url)
         case "flac": return try hashFLAC(url)
         case "ogg", "opus": return try hashOggPackets(url)
-        case "m4a": return try hashDecodedAudio(url)
+        case "m4a": return try await hashDecodedAudio(url)
         default: throw PortableIdentityError.unsupportedFormat(url.pathExtension)
         }
     }
@@ -236,10 +236,10 @@ enum AudioEssenceHasher {
     /// implementation. AVAssetReader hashes decoded linear PCM, which is slower
     /// but proves the safety property required during a before/after rewrite and
     /// naturally accounts for codec cookies and edit-list trimming.
-    private static func hashDecodedAudio(_ url: URL) throws -> String {
+    private static func hashDecodedAudio(_ url: URL) async throws -> String {
         let asset = AVURLAsset(url: url)
-        let tracks = asset.tracks(withMediaType: .audio)
-        guard tracks.count == 1, asset.tracks(withMediaType: .video).isEmpty else {
+        let tracks = try await asset.loadTracks(withMediaType: .audio)
+        guard tracks.count == 1, try await asset.loadTracks(withMediaType: .video).isEmpty else {
             throw PortableIdentityError.unsupportedFormat("non-audio-only M4A")
         }
         let reader = try AVAssetReader(asset: asset)
@@ -250,16 +250,26 @@ enum AudioEssenceHasher {
             AVLinearPCMIsNonInterleaved: false,
             AVLinearPCMIsBigEndianKey: false
         ])
+        guard reader.canAdd(output) else { throw PortableIdentityError.verificationFailed("unsupported M4A output") }
         reader.add(output)
         guard reader.startReading() else { throw reader.error ?? PortableIdentityError.verificationFailed("could not read M4A audio") }
         var hasher = SHA256()
         hasher.update(data: Data("M4A-PCM".utf8))
-        while let sample = output.copyNextSampleBuffer(), let block = CMSampleBufferGetDataBuffer(sample) {
-            var length = 0
-            var pointer: UnsafeMutablePointer<Int8>?
-            let status = CMBlockBufferGetDataPointer(block, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &length, dataPointerOut: &pointer)
-            guard status == kCMBlockBufferNoErr, let pointer else { throw PortableIdentityError.verificationFailed("could not access decoded M4A samples") }
-            hasher.update(data: Data(bytes: pointer, count: length))
+        while let sample = output.copyNextSampleBuffer() {
+            try Task.checkCancellation()
+            guard let block = CMSampleBufferGetDataBuffer(sample) else {
+                throw PortableIdentityError.verificationFailed("missing decoded M4A samples")
+            }
+            let length = CMBlockBufferGetDataLength(block)
+            guard length > 0 else { continue }
+            var bytes = Data(count: length)
+            let status = bytes.withUnsafeMutableBytes { destination in
+                CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: length, destination: destination.baseAddress!)
+            }
+            guard status == kCMBlockBufferNoErr else {
+                throw PortableIdentityError.verificationFailed("could not access decoded M4A samples")
+            }
+            hasher.update(data: bytes)
         }
         guard reader.status == .completed else { throw reader.error ?? PortableIdentityError.verificationFailed("M4A read did not complete") }
         return Data(hasher.finalize()).map { String(format: "%02x", $0) }.joined()
@@ -307,6 +317,7 @@ actor PortableIdentityTagger {
         let cutoff = now.addingTimeInterval(-age)
         var removed = 0
         for case let url as URL in enumerator {
+            try Task.checkCancellation()
             let name = url.lastPathComponent
             guard name.hasPrefix(".moonlight-") else { continue }
             let suffix = name.dropFirst(".moonlight-".count)
@@ -323,8 +334,19 @@ actor PortableIdentityTagger {
         return removed
     }
 
+    // A suspended M4A read still owns its running job.
+    private var processingJobs = false
+
     func recoverInterruptedJobs() {
+        guard !processingJobs else { return }
         try? db.write { database in
+            try database.execute(sql: """
+                DELETE FROM tagging_jobs WHERE state IN ('pending', 'running', 'failed_retryable')
+                AND NOT EXISTS (
+                    SELECT 1 FROM physical_files pf JOIN folders f USING(library_root_id)
+                    WHERE pf.physical_file_id = tagging_jobs.physical_file_id
+                )
+                """)
             try database.execute(sql: "UPDATE tagging_jobs SET state = 'pending' WHERE state = 'running'")
             if try PortableIdentitySettings.isEnabled(in: database) {
                 // Older builds could skip a file because its individual folder
@@ -343,7 +365,14 @@ actor PortableIdentityTagger {
     }
 
     func processPending(limit: Int = 2) async {
+        guard !processingJobs else { return }
         recoverInterruptedJobs()
+        processingJobs = true
+        defer { processingJobs = false }
+        _ = await processBatch(limit: limit)
+    }
+
+    private func processBatch(limit: Int) async -> Bool {
         let jobs = (try? db.read { database in
             try Row.fetchAll(database, sql: """
                 SELECT tj.physical_file_id, tj.may_replace_existing_identity,
@@ -358,20 +387,33 @@ actor PortableIdentityTagger {
                 LIMIT ?
             """, arguments: [Date(), limit])
         }) ?? []
-        for job in jobs { await process(job) }
+        var processed = false
+        for job in jobs {
+            guard !Task.isCancelled else { return false }
+            let id: String = job["physical_file_id"]
+            // Folder removal may have cancelled this job since the batch was read.
+            let claimed = try? db.write { database -> Bool in
+                try database.execute(sql: """
+                    UPDATE tagging_jobs SET state='running', last_attempt_at=?, next_attempt_at=NULL
+                    WHERE physical_file_id=? AND state IN ('pending','failed_retryable')
+                      AND (next_attempt_at IS NULL OR next_attempt_at<=?)
+                    """, arguments: [Date(), id, Date()])
+                return database.changesCount == 1
+            }
+            guard claimed == true else { continue }
+            processed = true
+            await process(job)
+        }
+        return processed
     }
 
     func drainPending(batchSize: Int = 2) async {
+        guard !processingJobs else { return }
+        recoverInterruptedJobs()
+        processingJobs = true
+        defer { processingJobs = false }
         while !Task.isCancelled {
-            let runnable = (try? db.read { database in
-                try Int.fetchOne(database, sql: """
-                    SELECT COUNT(*) FROM tagging_jobs
-                    WHERE state IN ('pending', 'failed_retryable')
-                      AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
-                """, arguments: [Date()])
-            }) ?? 0
-            guard runnable > 0 else { return }
-            await processPending(limit: max(1, batchSize))
+            guard await processBatch(limit: max(1, batchSize)) else { return }
             await Task.yield()
         }
     }
@@ -386,11 +428,10 @@ actor PortableIdentityTagger {
         }
         let relativePath: String = row["relative_path"]
         let url = root.appendingPathComponent(relativePath)
-        let portable = (try? db.read { try PortableIdentitySettings.isEnabled(in: $0) }) ?? true
+        let portable = (try? db.read { try PortableIdentitySettings.isEnabled(in: $0) }) ?? false
         guard portable else { mark(physicalID, state: .skippedUnwritable, error: nil); return }
-        mark(physicalID, state: .running, error: nil)
         do {
-            try tag(
+            try await tag(
                 url: url,
                 identity: identity,
                 expectedSize: row["file_size"],
@@ -398,13 +439,15 @@ actor PortableIdentityTagger {
                 allowReplacingExistingIdentity: mayReplaceExistingIdentity
             )
             let newValues = try url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
-            let essence = try AudioEssenceHasher.hash(url: url)
+            let essence = try await AudioEssenceHasher.hash(url: url)
             try db.write { database in
                 try database.execute(sql: "UPDATE tagging_jobs SET state = 'done', last_error = NULL, last_attempt_at = ? WHERE physical_file_id = ?", arguments: [Date(), physicalID])
                 try database.execute(sql: "UPDATE physical_files SET id_state = 'embedded', file_size = ?, mtime = ?, audio_hash = ? WHERE physical_file_id = ?", arguments: [newValues.fileSize, newValues.contentModificationDate, essence, physicalID])
                 try database.execute(sql: "UPDATE tracks SET id_state = 'embedded', file_size = ?, file_modified_at = ?, audio_hash = ? WHERE physical_file_id = ?", arguments: [newValues.fileSize, newValues.contentModificationDate, essence, physicalID])
                 try SyncEligibility.verifyFile(url, physicalFileID: physicalID, in: database)
             }
+        } catch is CancellationError {
+            mark(physicalID, state: .pending, error: nil)
         } catch let error as PortableIdentityError {
             switch error {
             case .unsupportedFormat:
@@ -451,7 +494,8 @@ actor PortableIdentityTagger {
         expectedSize: Int64?,
         expectedMtime: Date?,
         allowReplacingExistingIdentity: Bool = false
-    ) throws {
+    ) async throws {
+        let original = try FileVersion(url)
         let ext = url.pathExtension.lowercased()
         let expectedIdentity = identity.uppercased()
         guard PortableIdentityTag.supportedExtensions.contains(ext) else { throw PortableIdentityError.unsupportedFormat(ext) }
@@ -471,7 +515,7 @@ actor PortableIdentityTagger {
         if PortableIdentityTag.isFullyEmbedded(expectedIdentity, in: url) { return }
 
         let beforeTags = normalizedTags((TagLibBridge.getProperties(url.path) as? [String: String]) ?? [:])
-        let beforeHash = try AudioEssenceHasher.hash(url: url)
+        let beforeHash = try await AudioEssenceHasher.hash(url: url)
         let temporary = url.deletingLastPathComponent().appendingPathComponent(".moonlight-\(UUID().uuidString)-\(url.lastPathComponent)")
         defer { try? fileManager.removeItem(at: temporary) }
         try fileManager.copyItem(at: url, to: temporary)
@@ -480,16 +524,38 @@ actor PortableIdentityTagger {
         let afterTags = normalizedTags((TagLibBridge.getProperties(temporary.path) as? [String: String]) ?? [:])
         guard beforeTags == afterTags else { throw PortableIdentityError.verificationFailed("existing metadata changed") }
         guard PortableIdentityTag.isFullyEmbedded(expectedIdentity, in: temporary) else { throw PortableIdentityError.verificationFailed("identifier did not read back from every required frame") }
-        let afterHash = try AudioEssenceHasher.hash(url: temporary)
+        let afterHash = try await AudioEssenceHasher.hash(url: temporary)
         guard beforeHash == afterHash else { throw PortableIdentityError.verificationFailed("audio essence changed") }
 
         let descriptor = open(temporary.path, O_RDONLY)
         guard descriptor >= 0 else { throw POSIXError(.EIO) }
         defer { close(descriptor) }
         guard fsync(descriptor) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
-        _ = try fileManager.replaceItemAt(url, withItemAt: temporary, backupItemName: nil, options: [])
+        try Task.checkCancellation()
+        guard try FileVersion(url) == original else { throw PortableIdentityError.sourceChanged }
+        let backup = url.deletingLastPathComponent().appendingPathComponent(".moonlight-backup-\(UUID()).bak")
+        _ = try fileManager.replaceItemAt(url, withItemAt: temporary, backupItemName: backup.lastPathComponent,
+                                          options: .withoutDeletingBackupItem)
         guard PortableIdentityTag.isFullyEmbedded(expectedIdentity, in: url) else {
+            _ = try fileManager.replaceItemAt(url, withItemAt: backup)
             throw PortableIdentityError.verificationFailed("installed file did not retain its identifier")
+        }
+        try? fileManager.removeItem(at: backup)
+    }
+
+    private struct FileVersion: Equatable {
+        let inode: NSNumber?
+        let size: NSNumber?
+        let modified: Date?
+
+        init(_ url: URL) throws {
+            let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+            guard attributes[.type] as? FileAttributeType == .typeRegular else {
+                throw PortableIdentityError.sourceChanged
+            }
+            inode = attributes[.systemFileNumber] as? NSNumber
+            size = attributes[.size] as? NSNumber
+            modified = attributes[.modificationDate] as? Date
         }
     }
 

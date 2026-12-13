@@ -997,8 +997,6 @@ private struct TerminalMiniBox: View {
 private struct TerminalMiniMeter: View {
     let isPlaying: Bool
     @State private var levels: [CGFloat] = Array(repeating: 0.3, count: 16)
-    @State private var timer: Timer?
-
     var body: some View {
         GeometryReader { proxy in
             let barCount = max(8, Int(proxy.size.width / 14))
@@ -1016,25 +1014,17 @@ private struct TerminalMiniMeter: View {
                 }
             }
         }
-        .onAppear { if isPlaying { startAnimation() } }
-        .onDisappear { timer?.invalidate(); timer = nil }
-        .onChange(of: isPlaying) { playing in
-            if playing { startAnimation() } else { stopAnimation() }
-        }
-    }
-
-    private func startAnimation() {
-        timer?.invalidate()
-        timer = Timer.scheduledTimer(withTimeInterval: 0.12, repeats: true) { _ in
-            levels = levels.indices.map { _ in CGFloat.random(in: 0.10...0.96) }
-        }
-    }
-
-    private func stopAnimation() {
-        timer?.invalidate()
-        timer = nil
-        withAnimation(.easeOut(duration: 0.4)) {
-            levels = levels.map { _ in 0.12 }
+        .task(id: isPlaying) {
+            guard isPlaying else {
+                withAnimation(.easeOut(duration: 0.4)) {
+                    levels = levels.map { _ in 0.12 }
+                }
+                return
+            }
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
+                levels = levels.indices.map { _ in CGFloat.random(in: 0.10...0.96) }
+            }
         }
     }
 }
@@ -1643,6 +1633,7 @@ struct WindowModeWindowConfigurator: NSViewRepresentable {
         return constrainedFrame
     }
 
+    @MainActor
     final class Coordinator: NSObject, NSWindowDelegate {
         var lastMode: WindowMode?
         weak var previousDelegate: NSWindowDelegate?

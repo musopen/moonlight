@@ -481,7 +481,7 @@ struct AlbumDetailView: View {
         await MainActor.run { accentColor = color }
     }
 
-    private static func extractDominantColor(from cgImage: CGImage) -> Color? {
+    private nonisolated static func extractDominantColor(from cgImage: CGImage) -> Color? {
         let ciImage = CIImage(cgImage: cgImage)
         guard let filter = CIFilter(name: "CIAreaAverage", parameters: [
             kCIInputImageKey: ciImage,
@@ -500,7 +500,6 @@ struct AlbumDetailView: View {
         // RGB → HSB without NSColor (safe in Task.detached)
         let maxC = max(r, g, b), minC = min(r, g, b), delta = maxC - minC
         let saturation = maxC > 0 ? delta / maxC : 0
-        let brightness = maxC
 
         // Too desaturated (B&W photo, gray cover): fall back to dAccent
         guard saturation > 0.12 else { return nil }

@@ -111,6 +111,7 @@ Developers should also read [ARCHITECTURE.md](ARCHITECTURE.md) for a short techn
 ## Building Moonlight yourself
 
 You need a Mac with **Xcode 26 or later** and [XcodeGen](https://github.com/yonaskolb/XcodeGen).
+Both apps and their tests use Swift 6 language mode with complete concurrency checking.
 
 ```sh
 brew install xcodegen

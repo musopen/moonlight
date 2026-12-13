@@ -934,7 +934,7 @@ final class SyncIdentityTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: userFile.path))
     }
 
-    func testMalformedMP3TagBoundariesThrowInsteadOfUnderflowing() throws {
+    func testMalformedMP3TagBoundariesThrowInsteadOfUnderflowing() async throws {
         let malformed = directory.appendingPathComponent("malformed.mp3")
         var bytes = Data(repeating: 0, count: 64)
         bytes.replaceSubrange(0..<10, with: [0x49, 0x44, 0x33, 0x04, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00])
@@ -942,7 +942,10 @@ final class SyncIdentityTests: XCTestCase {
         bytes.replaceSubrange(44..<48, with: withUnsafeBytes(of: UInt32(32).littleEndian) { Data($0) })
         try bytes.write(to: malformed)
 
-        XCTAssertThrowsError(try AudioEssenceHasher.hash(url: malformed))
+        do {
+            _ = try await AudioEssenceHasher.hash(url: malformed)
+            XCTFail("Expected malformed MP3 to be rejected")
+        } catch PortableIdentityError.verificationFailed {}
     }
 
     func testArchivePreservesRedirectOriginsAndCannotGrantCloudEligibility() throws {
@@ -1275,7 +1278,7 @@ final class SyncIdentityTests: XCTestCase {
             if ext == "mp3" {
                 XCTAssertTrue(beforeTags.values.contains("FOREIGN-MBID-001"), "The MP3 fixture must carry a foreign MusicBrainz tag before Moonlight rewrites it")
             }
-            let beforeHash = try AudioEssenceHasher.hash(url: working)
+            let beforeHash = try await AudioEssenceHasher.hash(url: working)
             let beforeBytes = try Data(contentsOf: working)
             let resources = try working.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
             let identity = UUID().uuidString.uppercased()
@@ -1296,7 +1299,8 @@ final class SyncIdentityTests: XCTestCase {
                 let surfacedTags = try XCTUnwrap(TagLibBridge.getProperties(working.path) as? [String: String])
                 XCTAssertEqual(surfacedTags["MOONLIGHT_TRACK_ID"], identity, "TagLib must surface the TXXX description as the filtered property key")
             }
-            XCTAssertEqual(try AudioEssenceHasher.hash(url: working), beforeHash, ext)
+            let workingHash = try await AudioEssenceHasher.hash(url: working)
+            XCTAssertEqual(workingHash, beforeHash, ext)
             XCTAssertEqual(
                 normalizedTags(TagLibBridge.getProperties(working.path) as? [String: String]),
                 beforeTags,
@@ -1309,7 +1313,7 @@ final class SyncIdentityTests: XCTestCase {
         let bundled = try XCTUnwrap(
             Bundle(for: Self.self).url(forResource: "rewrite-fixture", withExtension: "mp3")
         )
-        let expectedHash = try AudioEssenceHasher.hash(url: bundled)
+        let expectedHash = try await AudioEssenceHasher.hash(url: bundled)
         let identity = UUID().uuidString.uppercased()
 
         let ufidOnly = directory.appendingPathComponent("ufid-only.mp3")
@@ -1324,7 +1328,8 @@ final class SyncIdentityTests: XCTestCase {
         XCTAssertEqual(PortableIdentityTag.read(from: ufidOnly), identity, "UFID-only MP3s must remain readable")
         try await tagFile(ufidOnly, identity: identity)
         XCTAssertEqual(TagLibBridge.moonlightTrackIDFrames(ufidOnly.path), ["UFID": identity, "TXXX": identity])
-        XCTAssertEqual(try AudioEssenceHasher.hash(url: ufidOnly), expectedHash)
+        let ufidOnlyHash = try await AudioEssenceHasher.hash(url: ufidOnly)
+        XCTAssertEqual(ufidOnlyHash, expectedHash)
 
         let txxxOnly = directory.appendingPathComponent("txxx-only.mp3")
         try FileManager.default.copyItem(at: bundled, to: txxxOnly)
@@ -1339,7 +1344,8 @@ final class SyncIdentityTests: XCTestCase {
         XCTAssertEqual(PortableIdentityTag.read(from: txxxOnly), identity, "TXXX-only MP3s must remain readable")
         try await tagFile(txxxOnly, identity: identity)
         XCTAssertEqual(TagLibBridge.moonlightTrackIDFrames(txxxOnly.path), ["UFID": identity, "TXXX": identity])
-        XCTAssertEqual(try AudioEssenceHasher.hash(url: txxxOnly), expectedHash)
+        let txxxOnlyHash = try await AudioEssenceHasher.hash(url: txxxOnly)
+        XCTAssertEqual(txxxOnlyHash, expectedHash)
     }
 
     func testMP3DisagreementPrefersUFIDAndTaggingReconcilesTXXX() async throws {

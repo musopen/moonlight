@@ -7,6 +7,21 @@ import XCTest
 
 final class ScannerTests: XCTestCase {
 
+    func testCancelledScanDoesNotRecordTimeoutsOrImportFiles() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let db = makeTemporaryDatabase()
+        let fixture = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "rewrite-fixture", withExtension: "mp3"))
+        try FileManager.default.copyItem(at: fixture, to: root.appendingPathComponent("cancelled.mp3"))
+        let result = await Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return await LibraryScanner(db: db).scan(folderURL: root) { _ in }
+        }.value
+        XCTAssertEqual(result?.failureMessage, "Scan cancelled")
+        XCTAssertEqual(result?.errorCount, 0)
+        XCTAssertEqual(try db.read { try Track.fetchCount($0) }, 0)
+    }
+
     func testScanReadsSortTagsAndClearsRemovedTagsOnRebuild() async throws {
         for ext in ["mp3", "m4a", "flac"] {
             try await checkSortTags(ext: ext)
@@ -943,7 +958,7 @@ final class ScannerTests: XCTestCase {
         let db = makeTemporaryDatabase()
         let store = FolderBookmarkStore(db: db)
 
-        try await store.addFolder(url: root)
+        _ = try await store.addFolder(url: root)
         let folders = await store.resolvedFolders()
         let folder = try XCTUnwrap(folders.first)
 
@@ -1150,5 +1165,45 @@ final class ScannerTests: XCTestCase {
         data.append(UInt8((value >> 8) & 0xff))
         data.append(UInt8((value >> 16) & 0xff))
         data.append(UInt8((value >> 24) & 0xff))
+    }
+}
+
+extension ScannerTests {
+    func testRemovingFolderCancelsPendingTagJobs() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let db = makeTemporaryDatabase()
+        let store = FolderBookmarkStore(db: db)
+        let fixture = try XCTUnwrap(Bundle(for: SyncIdentityTests.self).url(forResource: "rewrite-fixture", withExtension: "mp3"))
+        try FileManager.default.copyItem(at: fixture, to: root.appendingPathComponent("test.mp3"))
+        _ = try await store.addFolder(url: root)
+        let folders = await store.resolvedFolders()
+        let folder = try XCTUnwrap(folders.first)
+        _ = await LibraryScanner(db: db).scan(folderURL: root, folderId: folder.id, mode: .fullRebuild, trigger: .manual) { _ in }
+        let countSQL = "SELECT COUNT(*) FROM tagging_jobs WHERE state = 'pending' AND next_attempt_at IS NULL"
+        XCTAssertEqual(try db.read { try Int.fetchOne($0, sql: countSQL) }, 1)
+        try await store.removeFolder(id: folder.id)
+        XCTAssertEqual(try db.read { try Int.fetchOne($0, sql: "SELECT COUNT(*) FROM tracks") }, 0)
+        let worker = PortableIdentityTagger(db: db)
+        for _ in 0..<3 { await worker.processPending() }
+        XCTAssertEqual(try db.read { try Int.fetchOne($0, sql: countSQL) }, 0)
+    }
+    func testFailedDatabaseRefreshRestoresFileTags() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("sample.wav")
+        try makeMinimalWAVData().write(to: url)
+        try MetadataTagFileWriter.apply(TagEditPatch(setting: [.title: "Before"]), to: url)
+        let db = try DatabaseManager(path: root.appendingPathComponent("library.sqlite").path)
+        var track = Track(fileURL: url.absoluteString, title: "Before", dateAdded: Date())
+        try db.write {
+            try track.insert($0)
+            try $0.execute(sql: "CREATE TRIGGER test_refresh_error BEFORE UPDATE ON tracks BEGIN SELECT RAISE(ABORT, 'test refresh failure'); END")
+        }
+        let service = MetadataEditingService(db: db, bookmarkStore: FolderBookmarkStore(db: db))
+        let result = await service.apply(TagEditPatch(setting: [.title: "After"]), to: [track])
+        guard case .failed? = result.first?.status else { return XCTFail("Expected database refresh error") }
+        XCTAssertEqual(try db.read { try Track.fetchOne($0, key: track.dbId) }?.title, "Before")
+        XCTAssertEqual(try MetadataTagFileWriter.rawProperties(in: url)["TITLE"], "Before")
     }
 }

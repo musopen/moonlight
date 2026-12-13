@@ -321,7 +321,7 @@ private struct RadioFavoriteBookmark: View {
         }
         .buttonStyle(.plain)
         .onHover { isHovered = $0 }
-        .help(station.name)
+        .help(station.usesHTTP ? "\(station.name) · Unencrypted stream" : station.name)
         .contextMenu { ReportStationProblemButton(action: onReportProblem) }
     }
 
@@ -581,6 +581,11 @@ private struct RadioStationRow: View {
                     .lineLimit(1)
                     .frame(maxWidth: .infinity, alignment: .leading)
 
+                if station.usesHTTP {
+                    Image(systemName: "lock.open")
+                        .help("Unencrypted stream")
+                        .accessibilityLabel("Unencrypted stream")
+                }
                 Image(systemName: "star.fill")
                     .font(AppTheme.current.font(.icon, size: 8.5, weight: .medium))
                     .foregroundStyle(station.isPopular ? Color.textTertiary : Color.clear)
@@ -676,6 +681,7 @@ private struct RadioStationDetailsView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text(station.name).font(.headline)
+            detail("Connection", station.usesHTTP ? "Unencrypted HTTP" : "HTTPS")
             detail("Call sign", station.callSign)
             detail("Frequency", station.frequency)
             detail("Organization", station.organizationName)

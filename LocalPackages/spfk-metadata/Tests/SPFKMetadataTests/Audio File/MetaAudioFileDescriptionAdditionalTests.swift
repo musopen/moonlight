@@ -229,7 +229,7 @@ struct MetaAudioFileDescriptionCodableTests {
 /// Development tests to characterise how AVAudioFile and MetaAudioFileDescription behave
 /// with a WAV that has a wrong RIFF chunk size (data chunk outside declared boundary).
 @Suite(.tags(.development)) struct MalformedWAVInvestigationTests {
-    let url = URL(filePath: "/Users/rf/Downloads/TestResources/invalid-chunk-size.wav")
+    let url = Bundle.module.url(forResource: "invalid-chunk-size", withExtension: "wav")!
 
     /// Confirms the file exists before any other test runs.
     @Test func fileExists() {

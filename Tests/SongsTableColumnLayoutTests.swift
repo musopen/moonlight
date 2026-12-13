@@ -222,8 +222,8 @@ final class SongsTableColumnLayoutTests: XCTestCase {
 
     @MainActor
     func testRatingCellActionDoesNotChangeSelectionOrInvokePlayback() {
-        var selectedIDs: Set<Int64> = [10, 11]
-        var playedTrackID: Int64?
+        let selectedIDs: Set<Int64> = [10, 11]
+        let playedTrackID: Int64? = nil
         var ratedValue: Int?
         let cell = SongsRatingCellView(identifier: .init("rating-test"))
         cell.configure(rating: 2, isSelected: true) { ratedValue = $0 }
@@ -265,7 +265,7 @@ final class SongsTableColumnLayoutTests: XCTestCase {
     @MainActor
     func testFavoriteCellActionDoesNotChangeSelectionOrInvokePlayback() {
         let selectedIDs: Set<Int64> = [10, 11]
-        var playedTrackID: Int64?
+        let playedTrackID: Int64? = nil
         var favoriteValue: Bool?
         let cell = SongsFavoriteCellView(identifier: .init("favorite-test"))
         cell.configure(isFavorite: false, isSelected: true) { favoriteValue = $0 }

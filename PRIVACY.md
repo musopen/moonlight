@@ -48,6 +48,8 @@ configuration send no analytics at all.
 - **Playing a station.** Moonlight connects directly to the broadcaster's stream. The
   broadcaster sees your IP address, like any website does. Moonlight doesn't contact
   any station directory, and doesn't tell anyone else which stations you play.
+  Moonlight prefers HTTPS when the catalog offers it. Stations that only offer
+  unencrypted HTTP are marked in the player.
 
 ### Last.fm (only if you connect it)
 
@@ -55,6 +57,15 @@ If you connect a Last.fm account in **Settings > Integrations**, Moonlight sends
 artist, track, album and timing of what you play to Last.fm for scrobbling. Your
 Last.fm login is stored in the system Keychain. Nothing is sent to Last.fm unless you
 connect an account.
+
+If a submission needs to be retried, Moonlight keeps the listen and its Last.fm
+username in the local library. It only retries while that account is connected.
+Queued listens from older versions without a known username stay unsent.
+After a batch finishes, Moonlight temporarily saves its local queue IDs beside
+the library database so it can finish cleanup after a restart. This file contains
+no track details, usernames or login credentials.
+Disconnecting stops new submissions and clears queued listens. Moonlight shows
+a warning if it cannot finish cleanup.
 
 ### Feedback form (only if you use it)
 

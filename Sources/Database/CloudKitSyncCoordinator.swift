@@ -121,8 +121,7 @@ final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unchecked 
     private var configurationGeneration = 0
 
     private var engine: CKSyncEngine? {
-        get { lock.withLock { _engine } }
-        set { lock.withLock { _engine = newValue } }
+        lock.withLock { _engine }
     }
 
     init(manager: DatabaseManager) {
@@ -142,13 +141,9 @@ final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unchecked 
     }
 
     private func start(expectedGeneration: Int) async {
-        guard await lifecycleGate.begin() else {
-            // An app launch and a user changing the switch can overlap. Wait for
-            // the stale startup to finish, then only start the newest request.
-            try? await Task.sleep(for: .milliseconds(50))
+        while !(await lifecycleGate.begin()) {
+            do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
             guard isCurrentConfiguration(expectedGeneration), engine == nil else { return }
-            await start(expectedGeneration: expectedGeneration)
-            return
         }
         await performStart(expectedGeneration: expectedGeneration)
         await lifecycleGate.end()
@@ -157,13 +152,15 @@ final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unchecked 
     private func performStart(expectedGeneration: Int) async {
         let enabled = (try? manager.read { try String.fetchOne($0, sql: "SELECT value FROM settings WHERE key = 'icloud_sync_enabled'") }) == "1"
         guard isCurrentConfiguration(expectedGeneration) else { return }
-        await MainActor.run { status.isEnabled = enabled }
-        guard enabled else { return }
         await MainActor.run {
+            guard self.isCurrentConfiguration(expectedGeneration) else { return }
+            status.isEnabled = enabled
+            guard enabled else { return }
             status.isSyncing = true
             status.problem = nil
             status.details = "Preparing a private iCloud sync…"
         }
+        guard enabled, isCurrentConfiguration(expectedGeneration) else { return }
         do {
             // Account validation comes before CKSyncEngine construction. Besides
             // making a missing iCloud sign-in a normal, recoverable status, this
@@ -184,28 +181,31 @@ final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unchecked 
             )
             configuration.automaticallySync = true
             let newEngine = CKSyncEngine(configuration)
-            guard isCurrentConfiguration(expectedGeneration) else {
+            let installed = lock.withLock {
+                guard configurationGeneration == expectedGeneration else { return false }
+                _engine = newEngine
+                return true
+            }
+            guard installed else {
                 await newEngine.cancelOperations()
                 return
             }
-            engine = newEngine
             newEngine.state.add(pendingDatabaseChanges: [.saveZone(CKRecordZone(zoneID: zoneID))])
             await loadOutboxIntoEngine(force: false)
+            guard engine === newEngine else { return }
             try await newEngine.fetchChanges()
+            guard engine === newEngine else { return }
             try await newEngine.sendChanges()
         } catch {
             if isCurrentConfiguration(expectedGeneration) { await report(error) }
         }
-        if isCurrentConfiguration(expectedGeneration) {
-            await MainActor.run { status.isSyncing = false }
+        await MainActor.run {
+            if self.isCurrentConfiguration(expectedGeneration) { status.isSyncing = false }
         }
     }
 
+    @MainActor
     func setEnabled(_ enabled: Bool) async {
-        let generation = lock.withLock { () -> Int in
-            configurationGeneration += 1
-            return configurationGeneration
-        }
         do {
             try manager.write { db in
                 try db.execute(sql: "INSERT INTO settings (key, value) VALUES ('icloud_sync_enabled', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", arguments: [enabled ? "1" : "0"])
@@ -214,30 +214,37 @@ final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unchecked 
             await report(error)
             return
         }
-        await MainActor.run {
-            status.isEnabled = enabled
-            status.problem = nil
-            status.details = enabled ? "Preparing a private iCloud sync…" : nil
-            status.isSyncing = enabled
+        let generation = lock.withLock { () -> Int in
+            configurationGeneration += 1
+            return configurationGeneration
         }
-        if enabled { await start(expectedGeneration: generation) }
-        else {
-            await cancelEngine()
-        }
+        status.isEnabled = enabled
+        status.problem = nil
+        status.details = enabled ? "Preparing a private iCloud sync…" : nil
+        status.isSyncing = enabled
+        let previous = detachEngine()
+        await previous?.cancelOperations()
+        if enabled, isCurrentConfiguration(generation) { await start(expectedGeneration: generation) }
     }
 
     func synchronize(force: Bool = true) async {
         guard let engine else { return }
         guard await operationGate.begin() else { return }
         await loadOutboxIntoEngine(force: force)
-        await MainActor.run { status.isSyncing = true; status.problem = nil }
-        do {
-            try await engine.fetchChanges()
-            try await engine.sendChanges()
-        } catch {
-            await report(error)
+        await MainActor.run {
+            guard self.engine === engine else { return }
+            status.isSyncing = true
+            status.problem = nil
         }
-        await MainActor.run { status.isSyncing = false }
+        do {
+            if self.engine === engine { try await engine.fetchChanges() }
+            if self.engine === engine { try await engine.sendChanges() }
+        } catch {
+            if self.engine === engine { await report(error) }
+        }
+        await MainActor.run {
+            if self.engine === engine { status.isSyncing = false }
+        }
         await operationGate.end()
     }
 
@@ -245,6 +252,7 @@ final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unchecked 
     /// is no payload-ingestion API on `CKSyncEngine`; receiving a valid CloudKit
     /// notification is the signal to ask the engine to fetch its pending changes.
     @discardableResult
+    @MainActor
     func handleRemoteNotification(_ userInfo: [AnyHashable: Any]) async -> Bool {
         guard CloudRemoteNotificationPolicy.shouldFetch(
             isCloudKitNotification: CKNotification(fromRemoteNotificationDictionary: userInfo) != nil,
@@ -326,10 +334,23 @@ final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unchecked 
         await start()
     }
 
+    // Remove the old engine before suspending so its cancellation cannot clear a newer one.
+    private func detachEngine(matching expected: CKSyncEngine? = nil) -> CKSyncEngine? {
+        let detached = lock.withLock { () -> (CKSyncEngine?, Task<Void, Never>?) in
+            if let expected, _engine !== expected { return (nil, nil) }
+            let previous = (_engine, scheduledSync)
+            _engine = nil
+            scheduledSync = nil
+            inFlightOutboxGenerations.removeAll()
+            return previous
+        }
+        detached.1?.cancel()
+        return detached.0
+    }
+
     private func cancelEngine() async {
-        scheduledSync?.cancel()
-        await engine?.cancelOperations()
-        engine = nil
+        lock.withLock { configurationGeneration += 1 }
+        await detachEngine()?.cancelOperations()
     }
 
     private func isCurrentConfiguration(_ generation: Int) -> Bool {
@@ -386,6 +407,7 @@ final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unchecked 
     }
 
     func handleEvent(_ event: CKSyncEngine.Event, syncEngine: CKSyncEngine) async {
+        guard engine === syncEngine else { return }
         switch event {
         case .willFetchChanges:
             syncLog.notice("CKSyncEngine will fetch changes")
@@ -399,7 +421,14 @@ final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unchecked 
                 await report(error)
             }
         case .accountChange:
-            await MainActor.run { status.problem = .accountChanged; status.details = "Choose whether to keep local metadata separate or replace it with the new account's data." }
+            guard let previous = detachEngine(matching: syncEngine) else { return }
+            Task { await previous.cancelOperations() }
+            await MainActor.run {
+                guard self.engine == nil, status.isEnabled else { return }
+                status.isSyncing = false
+                status.problem = .accountChanged
+                status.details = "Choose whether to keep local metadata separate or replace it with the new account's data."
+            }
         case .fetchedRecordZoneChanges(let changes):
             try? await applyFetchedRecords(changes.modifications.map(\.record))
             // Record deletions are intentionally not interpreted as logical
@@ -501,9 +530,11 @@ final class CloudKitSyncCoordinator: NSObject, CKSyncEngineDelegate, @unchecked 
     }
 
     func nextRecordZoneChangeBatch(_ context: CKSyncEngine.SendChangesContext, syncEngine: CKSyncEngine) async -> CKSyncEngine.RecordZoneChangeBatch? {
+        guard engine === syncEngine else { return nil }
         let pending = syncEngine.state.pendingRecordZoneChanges.filter { context.options.scope.contains($0) }
-        return await CKSyncEngine.RecordZoneChangeBatch(pendingChanges: pending) { [weak self] recordID in
-            self?.record(for: recordID)
+        return await CKSyncEngine.RecordZoneChangeBatch(pendingChanges: pending) { [weak self, weak syncEngine] recordID in
+            guard let self, let syncEngine, self.engine === syncEngine else { return nil }
+            return self.record(for: recordID)
         }
     }
 

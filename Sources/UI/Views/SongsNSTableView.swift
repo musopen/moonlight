@@ -128,6 +128,7 @@ struct SongsNSTableView: NSViewRepresentable {
         weak var tableView: SongsAppKitTableView?
         private var lastTracks: [Track] = []
         private var lastRowIDs: [Int64]?
+        private var lastOriginalIndex: Int?
         private var lastCurrentTrackID: Int64?
         private var lastIsPlaying = false
         private var lastLayout: SongsTableColumnLayout?
@@ -175,7 +176,10 @@ struct SongsNSTableView: NSViewRepresentable {
             }
 
             let track = parent.tracks[row]
-            let isCurrent = track.dbId == parent.currentTrackID
+            let selected = parent.controller.originalIndex
+            let matchesQueue = parent.tracks.count == parent.controller.queue.count
+                && parent.tracks.indices.contains(selected) && parent.tracks[selected].dbId == parent.currentTrackID
+            let isCurrent = track.dbId == parent.currentTrackID && (!matchesQueue || selected == row)
             let isSelected = tableView.selectedRowIndexes.contains(row)
 
             if columnID == .artwork {
@@ -346,7 +350,7 @@ struct SongsNSTableView: NSViewRepresentable {
         @objc func doubleClickedRow(_ sender: NSTableView) {
             let row = sender.clickedRow
             guard row >= 0, row < parent.tracks.count, parent.tracks[row].isAvailable else { return }
-            parent.controller.play(track: parent.tracks[row], in: parent.tracks)
+            parent.controller.play(track: parent.tracks[row], in: parent.tracks, startingAt: row)
         }
 
         func headerMenu() -> NSMenu {
@@ -509,7 +513,7 @@ struct SongsNSTableView: NSViewRepresentable {
                   row >= 0, row < parent.tracks.count else {
                 return
             }
-            parent.controller.play(track: parent.tracks[row], in: parent.tracks)
+            parent.controller.play(track: parent.tracks[row], in: parent.tracks, startingAt: row)
         }
 
         @objc private func playSelectedTracks(_ sender: NSMenuItem) {
@@ -621,7 +625,7 @@ struct SongsNSTableView: NSViewRepresentable {
         func reloadIfNeeded(on tableView: NSTableView) {
             let shouldReload = parent.tracks != lastTracks
                 || parent.rowIDs != lastRowIDs
-                || parent.currentTrackID != lastCurrentTrackID
+                || parent.currentTrackID != lastCurrentTrackID || parent.controller.originalIndex != lastOriginalIndex
                 || parent.isPlaying != lastIsPlaying
                 || parent.columnLayout != lastLayout
 
@@ -639,7 +643,7 @@ struct SongsNSTableView: NSViewRepresentable {
                 })
                 var columnsToReload = columnsForTrackChanges(in: rowsToReload, on: tableView)
 
-                if parent.currentTrackID != lastCurrentTrackID || parent.isPlaying != lastIsPlaying {
+                if parent.currentTrackID != lastCurrentTrackID || parent.controller.originalIndex != lastOriginalIndex || parent.isPlaying != lastIsPlaying {
                     let playbackTrackIDs = Set([parent.currentTrackID, lastCurrentTrackID].compactMap { $0 })
                     rowsToReload.formUnion(IndexSet(parent.tracks.indices.filter {
                         guard let trackID = parent.tracks[$0].dbId else { return false }
@@ -663,6 +667,7 @@ struct SongsNSTableView: NSViewRepresentable {
             }
             lastTracks = parent.tracks
             lastRowIDs = parent.rowIDs
+            lastOriginalIndex = parent.controller.originalIndex
             lastCurrentTrackID = parent.currentTrackID
             lastIsPlaying = parent.isPlaying
             lastLayout = parent.columnLayout

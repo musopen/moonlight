@@ -7,14 +7,14 @@
 import CryptoKit
 import Foundation
 
-protocol LastFMAPIProviding: AnyObject {
+protocol LastFMAPIProviding: AnyObject, Sendable {
     func fetchRequestToken() async throws -> String
     func fetchSession(token: String) async throws -> LastFMSession
     func updateNowPlaying(sessionKey: String, track: LastFMTrackMetadata) async throws
     func submitScrobbles(sessionKey: String, scrobbles: [LastFMScrobble]) async throws -> LastFMSubmissionResult
 }
 
-protocol LastFMHTTPTransport: AnyObject {
+protocol LastFMHTTPTransport: AnyObject, Sendable {
     func data(for request: URLRequest) async throws -> (Data, URLResponse)
 }
 

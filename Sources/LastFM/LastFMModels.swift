@@ -87,6 +87,7 @@ struct LastFMOutboxEntry: Codable, FetchableRecord, PersistableRecord, TableReco
     static let databaseTableName = "lastfm_scrobble_outbox"
 
     let id: String
+    let username: String?
     let artist: String
     let track: String
     let album: String?
@@ -99,7 +100,7 @@ struct LastFMOutboxEntry: Codable, FetchableRecord, PersistableRecord, TableReco
     var nextAttemptAt: Date
 
     enum CodingKeys: String, CodingKey {
-        case id, artist, track, album
+        case id, username, artist, track, album
         case albumArtist = "album_artist"
         case duration
         case trackNumber = "track_number"
@@ -109,7 +110,8 @@ struct LastFMOutboxEntry: Codable, FetchableRecord, PersistableRecord, TableReco
         case nextAttemptAt = "next_attempt_at"
     }
 
-    init(scrobble: LastFMScrobble, now: Date) {
+    init(scrobble: LastFMScrobble, username: String, now: Date) {
+        self.username = username
         id = scrobble.id
         artist = scrobble.metadata.artist
         track = scrobble.metadata.track

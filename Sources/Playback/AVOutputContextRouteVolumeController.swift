@@ -10,6 +10,7 @@ import Combine
 import Foundation
 import ObjectiveC
 
+@MainActor
 enum AVOutputContextSPI {
     private static let sharedContext: AnyObject? = makeAudioContext()
 
@@ -136,7 +137,7 @@ final class AVOutputContextRouteVolumeController: RouteVolumeControlling {
     private var candidateTargets: [AnyObject] = []
     private let volumeSubject = PassthroughSubject<Float, Never>()
     private let routeChangeSubject = PassthroughSubject<Void, Never>()
-    private var observers: [NSObjectProtocol] = []
+    private var observers = Set<AnyCancellable>()
     private var isActive = false
 
     init(context: AnyObject? = AVOutputContextSPI.sharedAudioContext) {
@@ -221,30 +222,24 @@ final class AVOutputContextRouteVolumeController: RouteVolumeControlling {
             "AVOutputContextOutputDevicesDidChangeNotification"
         ].map { Notification.Name($0) }
 
-        observers = notificationNames.map { name -> NSObjectProtocol in
-            let observer: NSObjectProtocol = NotificationCenter.default.addObserver(
-                forName: name,
-                object: nil,
-                queue: .main
-            ) { [weak self] notification in
-                guard let self else { return }
-                let notificationObject = notification.object as AnyObject?
-                self.refreshCandidates(from: notificationObject)
-                if self.isActive, let volume = AVOutputContextSPI.volume(self.activeTarget) {
-                    self.volumeSubject.send(volume)
+        for name in notificationNames {
+            NotificationCenter.default.publisher(for: name)
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self] notification in
+                    guard let self else { return }
+                    let notificationObject = notification.object as AnyObject?
+                    self.refreshCandidates(from: notificationObject)
+                    if self.isActive, let volume = AVOutputContextSPI.volume(self.activeTarget) {
+                        self.volumeSubject.send(volume)
+                    }
+                    if name.rawValue != "AVOutputContextVolumeDidChangeNotification" {
+                        self.routeChangeSubject.send(())
+                    } else if !self.isActive, notificationObject.map(AVOutputContextSPI.canSetVolume) == true {
+                        self.routeChangeSubject.send(())
+                    }
+                    RouteVolumeDiagnostics.log("AVOutputContext notification \(name.rawValue) object=\(AVOutputContextSPI.describe(notificationObject)) activeTarget=\(AVOutputContextSPI.describe(self.activeTarget))")
                 }
-                if name.rawValue != "AVOutputContextVolumeDidChangeNotification" {
-                    self.routeChangeSubject.send(())
-                } else if !self.isActive, notificationObject.map(AVOutputContextSPI.canSetVolume) == true {
-                    self.routeChangeSubject.send(())
-                }
-                RouteVolumeDiagnostics.log("AVOutputContext notification \(name.rawValue) object=\(AVOutputContextSPI.describe(notificationObject)) activeTarget=\(AVOutputContextSPI.describe(self.activeTarget))")
-            }
-            return observer
+                .store(in: &observers)
         }
-    }
-
-    deinit {
-        observers.forEach(NotificationCenter.default.removeObserver)
     }
 }

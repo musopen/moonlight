@@ -7,6 +7,7 @@
 
 import AppKit
 import SwiftUI
+import Combine
 import GRDB
 import UniformTypeIdentifiers
 
@@ -91,7 +92,7 @@ struct AlbumsGridView: View {
 
     private func tracksFor(_ album: Album) async -> [Track] {
         do {
-            return try await appState.db.read { db in
+            return try appState.db.read { db in
                 try LibraryAlbumQuery.tracks(for: album, in: db)
             }
         } catch {
@@ -680,7 +681,7 @@ struct AlbumCell: View {
 
                     pendingPlayback = true
                     Task {
-                        guard let tracks = try? await appState.db.read({ db in
+                        guard let tracks = try? appState.db.read({ db in
                             try LibraryAlbumQuery.tracks(for: album, in: db)
                         }), let first = tracks.first else {
                             await MainActor.run { pendingPlayback = false }
@@ -724,7 +725,7 @@ struct AlbumCell: View {
         .contextMenu {
             Button {
                 Task {
-                    guard let tracks = try? await appState.db.read({ db in
+                    guard let tracks = try? appState.db.read({ db in
                         try LibraryAlbumQuery.tracks(for: album, in: db)
                     }) else { return }
                     appState.editAlbumTags(title: "Edit Album Tags", tracks: tracks)
@@ -765,7 +766,7 @@ private struct AlbumPlayOverlayIcon: View {
 }
 
 private struct AlbumFramePreferenceKey: PreferenceKey {
-    static var defaultValue: [Int64: CGRect] = [:]
+    static let defaultValue: [Int64: CGRect] = [:]
 
     static func reduce(value: inout [Int64: CGRect], nextValue: () -> [Int64: CGRect]) {
         value.merge(nextValue(), uniquingKeysWith: { _, new in new })

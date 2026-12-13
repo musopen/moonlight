@@ -8,6 +8,7 @@ import SwiftUI
 import AppKit
 import GRDB
 
+@MainActor
 private final class ArtworkImageCache {
     static let shared = ArtworkImageCache()
 

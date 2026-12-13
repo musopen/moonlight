@@ -16,6 +16,7 @@ enum PlaybackState: Equatable {
     case error(String)
 }
 
+@MainActor
 protocol PlaybackEngine: AnyObject {
     var state: PlaybackState { get }
     var currentTime: TimeInterval { get }
@@ -34,6 +35,7 @@ protocol PlaybackEngine: AnyObject {
     func setVolume(_ volume: Float)
 }
 
+@MainActor
 protocol AudioLevelProviding {
     var audioLevelsPublisher: AnyPublisher<[Float], Never> { get }
 }

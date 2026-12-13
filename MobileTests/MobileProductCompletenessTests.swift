@@ -1,3 +1,4 @@
+import AVFoundation
 import GRDB
 import MediaPlayer
 import SPFKMetadataC
@@ -24,14 +25,14 @@ final class MobileProductCompletenessTests: XCTestCase {
         }
     }
 
-    override func setUpWithError() throws {
+    override func setUp() async throws {
         directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("MoonlightMobileProductTests-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         database = try DatabaseManager(path: directory.appendingPathComponent("library.sqlite").path)
     }
 
-    override func tearDownWithError() throws {
+    override func tearDown() async throws {
         for url in containerFiles { try? FileManager.default.removeItem(at: url) }
         database = nil
         try? FileManager.default.removeItem(at: directory)
@@ -105,7 +106,7 @@ final class MobileProductCompletenessTests: XCTestCase {
         XCTAssertEqual(try availability(of: missingID), "unavailable")
     }
 
-    func testDeleteTrackRemovesAudioReportsStorageAndTombstonesMembership() throws {
+    func testDeleteTrackRemovesAudioReportsStorageAndPreservesMembership() throws {
         let file = try makeContainerFile(named: "delete-\(UUID().uuidString).m4a", bytes: 128)
         let trackID = try insertTrack(file: file)
         let track = try XCTUnwrap(database.read { try Track.fetchOne($0, key: trackID) })
@@ -121,7 +122,7 @@ final class MobileProductCompletenessTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
         XCTAssertEqual(try availability(of: trackID), "deleted")
         XCTAssertEqual(try MobileLibraryMaintenance.storageUsage(in: database), 0)
-        XCTAssertNotNil(try database.read { try Date.fetchOne($0, sql: "SELECT deleted_at FROM playlist_tracks WHERE playlist_entry_id='DELETE-ENTRY'") })
+        XCTAssertEqual(try database.read { try Int.fetchOne($0, sql: "SELECT COUNT(*) FROM playlist_tracks WHERE playlist_entry_id='DELETE-ENTRY' AND deleted_at IS NULL") }, 1)
         XCTAssertEqual(try database.read { try Int.fetchOne($0, sql: "SELECT COUNT(*) FROM sync_outbox WHERE record_name='entry_DELETE-ENTRY'") }, 0)
     }
 
@@ -211,5 +212,108 @@ final class MobileProductCompletenessTests: XCTestCase {
 
     private func availability(of trackID: Int64) throws -> String? {
         try database.read { try String.fetchOne($0, sql: "SELECT availability_status FROM tracks WHERE id=?", arguments: [trackID]) }
+    }
+}
+
+extension MobileProductCompletenessTests {
+    func testOverlappingImportsPreserveBothUntaggedCopies() async throws {
+        let fixture = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "duplicate-source", withExtension: "m4a"))
+        let source = directory.appendingPathComponent("\(UUID()).m4a")
+        try FileManager.default.copyItem(at: fixture, to: source)
+        let service = MobileImportService(database: database, writerID: { _ in "TEST-WRITER" })
+        async let first = service.importFiles([source]) { _ in }
+        async let second = service.importFiles([source]) { _ in }
+        let failures = await first + second
+        XCTAssertEqual(failures, [])
+        let tracks = try database.read { try Track.fetchAll($0) }
+        XCTAssertEqual(Set(tracks.map(\.fileURL)).count, 2)
+        for track in tracks {
+            containerFiles.append(try XCTUnwrap(ContainerPathResolver.existingURL(forStoredFileURL: track.fileURL)))
+        }
+    }
+
+    func testResumableInterruptionCannotStartPausedPlayback() async throws {
+        let url = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "duplicate-source", withExtension: "m4a"))
+        let player = MobilePlaybackController()
+        let track = Track(fileURL: url.absoluteString, title: "Paused", dateAdded: Date(), trackSyncId: UUID().uuidString)
+        player.play(track, queue: [track])
+        player.togglePlayPause()
+        XCTAssertEqual(player.currentTrack?.trackSyncId, track.trackSyncId)
+        XCTAssertFalse(player.isPlaying)
+        let session = AVAudioSession.sharedInstance()
+        for type in [AVAudioSession.InterruptionType.began, .ended] {
+            NotificationCenter.default.post(name: AVAudioSession.interruptionNotification, object: session, userInfo: [
+                AVAudioSessionInterruptionTypeKey: type.rawValue,
+                AVAudioSessionInterruptionOptionKey: AVAudioSession.InterruptionOptions.shouldResume.rawValue
+            ])
+            await Task.yield()
+        }
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertFalse(player.isPlaying)
+    }
+
+    func testQueueNavigationPreservesRepeatedOccurrencesAndDoesNotCountFailedLoads() async throws {
+        let a = try makeContainerFile(named: "\(UUID()).m4a", bytes: 16)
+        let b = try makeContainerFile(named: "\(UUID()).m4a", bytes: 16)
+        let aID = try insertTrack(file: a, title: "A")
+        let bID = try insertTrack(file: b, title: "B")
+        let first = try XCTUnwrap(database.read { try Track.fetchOne($0, key: aID) })
+        let second = try XCTUnwrap(database.read { try Track.fetchOne($0, key: bID) })
+        var missing = second
+        missing.availabilityStatus = "unavailable"
+        let controller = MobilePlaybackController()
+        var starts = 0
+        let failure = expectation(description: "The selected file failed to decode")
+        controller.didFailTrack = { track, _ in
+            XCTAssertEqual(track.dbId, bID)
+            failure.fulfill()
+        }
+        controller.didBeginTrack = { _ in starts += 1 }
+        controller.play(first, queue: [missing, first, first, second], startingAt: 2)
+        controller.next()
+        XCTAssertEqual(controller.currentTrack?.dbId, bID)
+        controller.previous()
+        controller.previous()
+        controller.next()
+        XCTAssertEqual(controller.currentTrack?.dbId, aID)
+        controller.next()
+        XCTAssertEqual(controller.currentTrack?.dbId, bID)
+        await fulfillment(of: [failure], timeout: 5)
+        XCTAssertEqual(starts, 0)
+    }
+
+    func testDeletingVerifiedAudioPreservesMembershipThroughReimport() async throws {
+        let source = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "duplicate-source", withExtension: "m4a"))
+        let service = MobileImportService(database: database, writerID: { _ in "TEST-WRITER" })
+        let failures = await service.importFiles([source]) { _ in }
+        XCTAssertTrue(failures.isEmpty)
+        let track = try XCTUnwrap(database.read { try Track.fetchOne($0) })
+        let imported = try XCTUnwrap(ContainerPathResolver.existingURL(forStoredFileURL: track.fileURL))
+        containerFiles.append(imported)
+        let backup = directory.appendingPathComponent("identified.m4a")
+        try FileManager.default.copyItem(at: imported, to: backup)
+        var playlist = Playlist(name: "Test", dateCreated: Date(), dateModified: Date())
+        try database.write { db in
+            XCTAssertTrue(try SyncEligibility.isVerified(track.trackSyncId, in: db))
+            try playlist.insert(db)
+            try db.execute(sql: "INSERT INTO playlist_tracks (playlist_id, track_id, position, playlist_entry_id, ordering_key, ordering_key_rev, created_at) VALUES (?, ?, 0, ?, 'U', '', ?)", arguments: [playlist.id, track.dbId, UUID().uuidString.uppercased(), Date()])
+            try db.execute(sql: "DELETE FROM sync_outbox")
+        }
+        try MobileLibraryMaintenance.delete(track: track, in: database)
+        let deletes = try database.read { db in
+            try SQLiteSyncTransport.pending(in: db).filter { pending in
+                if case .entry(let item) = pending.record { return item.deletedAt != nil }
+                return false
+            }.count
+        }
+        XCTAssertEqual(deletes, 0)
+        let errors = await service.importFiles([backup]) { _ in }
+        XCTAssertTrue(errors.isEmpty)
+        let restored = try XCTUnwrap(database.read { try Track.fetchOne($0, key: track.dbId) })
+        XCTAssertTrue(restored.isAvailable)
+        containerFiles.append(try XCTUnwrap(ContainerPathResolver.existingURL(forStoredFileURL: restored.fileURL)))
+        XCTAssertEqual(try database.read {
+            try Int.fetchOne($0, sql: "SELECT COUNT(*) FROM playlist_tracks WHERE track_id=? AND deleted_at IS NULL", arguments: [restored.dbId])
+        }, 1)
     }
 }

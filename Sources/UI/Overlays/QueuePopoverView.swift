@@ -31,9 +31,10 @@ struct QueuePopoverView: View {
     private var queueList: some View {
         ScrollViewReader { proxy in
             List {
-                ForEach(controller.queue, id: \.dbId) { track in
+                ForEach(controller.queue.indices, id: \.self) { index in
+                    let track = controller.queue[index]
                     HStack {
-                        if controller.currentTrack?.hasSameIdentity(as: track) == true {
+                        if controller.currentTrack != nil && controller.currentIndex == index {
                             Image(systemName: "speaker.wave.2.fill")
                                 .font(.caption)
                                 .foregroundStyle(Color.accentColor)
@@ -51,14 +52,14 @@ struct QueuePopoverView: View {
                     .contentShape(Rectangle())
                     .onTapGesture(count: 2) {
                         guard track.isAvailable else { return }
-                        controller.play(track: track, in: controller.queue)
+                        controller.playQueueItem(at: index)
                     }
                 }
             }
             .listStyle(.plain)
             .onAppear {
-                if let current = controller.currentTrack {
-                    proxy.scrollTo(current.dbId, anchor: .center)
+                if controller.currentTrack != nil {
+                    proxy.scrollTo(controller.currentIndex, anchor: .center)
                 }
             }
         }

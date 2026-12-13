@@ -63,6 +63,21 @@ final class MobileReleaseBlockerTests: XCTestCase {
         XCTAssertEqual(storedURL, ContainerFileReference(root: .manual, relativePath: "Legacy Song.flac")?.rawValue)
     }
 
+    @MainActor
+    func testDisabledCloudSyncIgnoresPushAndStaysOffAfterStartup() async throws {
+        let database = try DatabaseManager(path: ":memory:")
+        let sync = CloudKitSyncCoordinator(manager: database)
+        await sync.setEnabled(false)
+        await sync.start()
+        let accepted = await sync.handleRemoteNotification([:])
+        XCTAssertFalse(accepted)
+        XCTAssertFalse(sync.status.isEnabled)
+        XCTAssertFalse(sync.status.isSyncing)
+        XCTAssertEqual(try database.read {
+            try String.fetchOne($0, sql: "SELECT value FROM settings WHERE key = 'icloud_sync_enabled'")
+        }, "0")
+    }
+
     func testCloudPushTriggersFetchOnlyWhenEngineCanHandleIt() {
         XCTAssertTrue(CloudRemoteNotificationPolicy.shouldFetch(isCloudKitNotification: true, engineIsAvailable: true))
         XCTAssertFalse(CloudRemoteNotificationPolicy.shouldFetch(isCloudKitNotification: false, engineIsAvailable: true))
@@ -71,7 +86,8 @@ final class MobileReleaseBlockerTests: XCTestCase {
 
     @MainActor
     func testMobileImportWorkRunsOffMainActor() async throws {
-        let ranOnMainThread = await MobileBackgroundWork.run { Thread.isMainThread }
+        @Sendable func isMainThread() -> Bool { Thread.isMainThread }
+        let ranOnMainThread = await MobileBackgroundWork.run { isMainThread() }
         XCTAssertFalse(ranOnMainThread)
     }
 

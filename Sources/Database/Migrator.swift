@@ -353,6 +353,13 @@ enum Migrator {
             try db.create(index: "tracks_artist_id", on: "tracks", columns: ["artist_id"], ifNotExists: true)
         }
 
+        migrator.registerMigration("v19_lastfm_outbox_owner") { db in
+            guard try db.tableExists("lastfm_scrobble_outbox") else { return }
+            // Pre-upgrade listens have no provable owner. Leave them unassigned.
+            try db.execute(sql: "ALTER TABLE lastfm_scrobble_outbox ADD COLUMN username TEXT")
+            try db.create(index: "lastfm_owner_retry", on: "lastfm_scrobble_outbox", columns: ["username", "next_attempt_at"])
+        }
+
         migrator.registerMigration("v20_local_sort_tags") { db in
             try db.alter(table: "tracks") { table in
                 table.add(column: "artist_sort", .text)

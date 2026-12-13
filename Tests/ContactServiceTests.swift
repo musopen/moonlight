@@ -21,9 +21,7 @@ final class ContactServiceTests: XCTestCase {
     }
 
     func testSuccessfulSubmissionUsesExpectedRequest() async throws {
-        var capturedRequest: URLRequest?
         let transport = ContactStubTransport { request in
-            capturedRequest = request
             return (Data(#"{"ok":true}"#.utf8), Self.response(for: request, statusCode: 200))
         }
 
@@ -32,6 +30,7 @@ final class ContactServiceTests: XCTestCase {
             message: "  Please add playlists. "
         )
 
+        let capturedRequest = await transport.capturedRequest
         let request = try XCTUnwrap(capturedRequest)
         XCTAssertEqual(request.url, Self.endpoint)
         XCTAssertEqual(request.httpMethod, "POST")
@@ -65,9 +64,7 @@ final class ContactServiceTests: XCTestCase {
     }
 
     func testSubmissionPrefixIsAddedAfterValidation() async throws {
-        var capturedRequest: URLRequest?
         let transport = ContactStubTransport { request in
-            capturedRequest = request
             return (Data(#"{"ok":true}"#.utf8), Self.response(for: request, statusCode: 200))
         }
 
@@ -77,6 +74,7 @@ final class ContactServiceTests: XCTestCase {
             prefix: "[Theme suggestion]\\n\\n"
         )
 
+        let capturedRequest = await transport.capturedRequest
         let request = try XCTUnwrap(capturedRequest)
         XCTAssertEqual(
             try JSONDecoder().decode(ContactRequest.self, from: XCTUnwrap(request.httpBody)).message,
@@ -183,14 +181,16 @@ final class ContactServiceTests: XCTestCase {
     }
 }
 
-private final class ContactStubTransport: ContactHTTPTransport {
-    let handler: (URLRequest) throws -> (Data, URLResponse)
+private actor ContactStubTransport: ContactHTTPTransport {
+    private(set) var capturedRequest: URLRequest?
+    let handler: @Sendable (URLRequest) throws -> (Data, URLResponse)
 
-    init(handler: @escaping (URLRequest) throws -> (Data, URLResponse)) {
+    init(handler: @escaping @Sendable (URLRequest) throws -> (Data, URLResponse)) {
         self.handler = handler
     }
 
     func data(for request: URLRequest) async throws -> (Data, URLResponse) {
-        try handler(request)
+        capturedRequest = request
+        return try handler(request)
     }
 }

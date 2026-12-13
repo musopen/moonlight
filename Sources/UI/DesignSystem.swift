@@ -6,6 +6,8 @@
 // of each page, the search field and toolbar buttons.
 
 import SwiftUI
+import os
+import Combine
 import AppKit
 
 // MARK: - Color tokens
@@ -33,14 +35,14 @@ enum AppTheme: String, CaseIterable, Identifiable {
 
     static let storageKey = "appearance_theme"
     static let defaultTheme: AppTheme = .oneDark
-    private static var activeTheme: AppTheme = {
+    private static let activeTheme = OSAllocatedUnfairLock<AppTheme>(initialState: {
         let storedValue = UserDefaults.standard.string(forKey: storageKey) ?? ""
         if storedValue == "arcadeGold" {
             UserDefaults.standard.set(AppTheme.terminal.rawValue, forKey: storageKey)
             return .terminal
         }
         return AppTheme(rawValue: storedValue) ?? defaultTheme
-    }()
+    }())
 
     var id: String { rawValue }
     var isDefault: Bool { self == Self.defaultTheme }
@@ -120,11 +122,12 @@ enum AppTheme: String, CaseIterable, Identifiable {
     }
 
     static var current: AppTheme {
-        activeTheme
+        activeTheme.withLock { $0 }
     }
 
+    @MainActor
     func persist() {
-        Self.activeTheme = self
+        Self.activeTheme.withLock { $0 = self }
         UserDefaults.standard.set(rawValue, forKey: Self.storageKey)
     }
 
@@ -1168,6 +1171,7 @@ private struct DeferredFocusTextField: NSViewRepresentable {
         coordinator.dismantle()
     }
 
+    @MainActor
     final class Coordinator: NSObject, NSTextFieldDelegate {
         @Binding var text: String
         private weak var textField: NSTextField?

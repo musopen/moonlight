@@ -16,7 +16,9 @@ enum RepeatMode: String, CaseIterable {
 private struct PendingFileRecovery {
     let track: Track
     let tracks: [Track]
-    let shouldIncrementPlayCount: Bool
+    let requestID = UUID()
+    let index: Int
+    let reuseQueue: Bool
 }
 
 @MainActor
@@ -57,7 +59,17 @@ final class PlaybackController: ObservableObject {
     private var nowPlayingUpdater: NowPlayingUpdater?
     private var mediaKeyMonitor: MediaKeyMonitor?
     private var preparedNextTrack: Track?
-    private var unshuffledQueue: [Track]?
+    // Each shuffled occurrence maps to its original position, including repeats.
+    private var originalPositions: [Int]?
+    private var awaitingPlaybackStart = false
+    private var queueRefresh: Task<Void, Never>?
+
+    var originalIndex: Int {
+        if let originalPositions, originalPositions.indices.contains(currentIndex) {
+            return originalPositions[currentIndex]
+        }
+        return currentIndex
+    }
     private var pendingRestorePosition: (trackId: Int64, position: TimeInterval)?
     private var hasStartedPlayback = false
     private var lastMediaCommand: (command: MediaKeyCommand, time: TimeInterval)?
@@ -66,7 +78,7 @@ final class PlaybackController: ObservableObject {
 
     /// Set by AppState so playback can request a library reconciliation without
     /// coupling the controller to folder bookmarks or the scanner.
-    var unavailableFileRecoveryHandler: ((Track) -> Void)?
+    var unavailableFileRecoveryHandler: ((Track, UUID) -> Void)?
 
     init(
         db: DatabaseManager,
@@ -95,11 +107,24 @@ final class PlaybackController: ObservableObject {
         }
     }
 
-    func play(track: Track, in tracks: [Track] = []) {
-        startPlayback(track: track, in: tracks, shouldIncrementPlayCount: true)
+    func play(track: Track, in tracks: [Track] = [], startingAt index: Int? = nil) {
+        let items = tracks.isEmpty ? [track] : tracks
+        let selected = index ?? items.firstIndex { $0.hasSameIdentity(as: track) } ?? 0
+        guard items.indices.contains(selected), items[selected].hasSameIdentity(as: track) else {
+            startPlayback(track: track, in: [track], index: 0, reuseQueue: false)
+            return
+        }
+        startPlayback(track: track, in: items, index: selected, reuseQueue: false)
     }
 
-    private func startPlayback(track: Track, in tracks: [Track] = [], shouldIncrementPlayCount: Bool) {
+    func playQueueItem(at index: Int) {
+        guard queue.indices.contains(index) else { return }
+        startPlayback(track: queue[index], in: queue, index: index, reuseQueue: true)
+    }
+
+    private func startPlayback(track: Track, in tracks: [Track], index: Int, reuseQueue: Bool) {
+        pendingFileRecovery = nil
+        isRecoveringUnavailableFile = false
         failedRadioStation = nil
         playbackError = nil
         unavailableTrackForPlayback = nil
@@ -114,26 +139,26 @@ final class PlaybackController: ObservableObject {
             beginFileRecovery(
                 track: currentTrackRecord,
                 tracks: tracks,
-                shouldIncrementPlayCount: shouldIncrementPlayCount
+                index: index, reuseQueue: reuseQueue
             )
             return
         }
 
-        let requestedQueue = refreshedQueue(tracks.isEmpty ? [currentTrackRecord] : tracks)
-        if isShuffled, !requestedQueue.hasSameTrackOrder(as: queue) {
-            unshuffledQueue = requestedQueue
-            queue = shuffledQueue(from: requestedQueue, keeping: currentTrackRecord)
+        if reuseQueue {
+            currentIndex = index
         } else {
-            if !isShuffled {
-                unshuffledQueue = nil
-            }
-            queue = requestedQueue
+            queue = tracks
+            currentIndex = index
+            originalPositions = nil
+            if isShuffled { shuffleKeepingCurrent() }
+            refreshPersistedTracks(removeDeleted: false)
         }
-        currentIndex = queue.firstIndex(where: { $0.hasSameIdentity(as: currentTrackRecord) }) ?? 0
+        if queue[currentIndex] != currentTrackRecord { queue[currentIndex] = currentTrackRecord }
+        lastFMScrobbler?.playbackDidStop()
+        awaitingPlaybackStart = false
         currentRadioStation = nil
         currentTrack = currentTrackRecord
-        let nextTrack = nextTrackAfterCurrent()
-        preparedNextTrack = gaplessPlaybackEnabled ? nextTrack : nil
+        preparedNextTrack = gaplessPlaybackEnabled ? nextTrackAfterCurrent() : nil
         do {
             try engine.play(url: url, nextURL: preparedNextTrack.flatMap { URL(string: $0.fileURL) })
         } catch {
@@ -146,13 +171,19 @@ final class PlaybackController: ObservableObject {
             engine.seek(to: restoredPosition)
         }
         hasStartedPlayback = true
-        isPlaying = true
-        lastFMScrobbler?.trackDidStart(currentTrackRecord, position: engine.currentTime)
-        persistSession(positionOverride: restoredPosition)
-        if shouldIncrementPlayCount {
-            incrementPlayCount(for: track)
-            UsageAnalytics.logPlaybackStarted(queueSize: queue.count, shuffled: isShuffled)
-        }
+        awaitingPlaybackStart = true
+        isPlaying = engine.state == .playing
+        isLoading = engine.state == .loading
+        confirmPlaybackStart()
+    }
+
+    private func confirmPlaybackStart() {
+        guard awaitingPlaybackStart, engine.state == .playing, let currentTrack else { return }
+        awaitingPlaybackStart = false
+        lastFMScrobbler?.trackDidStart(currentTrack, position: engine.currentTime)
+        persistSession()
+        incrementPlayCount(for: currentTrack)
+        UsageAnalytics.logPlaybackStarted(queueSize: queue.count, shuffled: isShuffled)
     }
 
     func playRadio(station: RadioStation, streamURL: URL) {
@@ -165,7 +196,9 @@ final class PlaybackController: ObservableObject {
 
         lastFMScrobbler?.playbackDidStop()
         queue = []
-        unshuffledQueue = nil
+        originalPositions = nil
+        queueRefresh?.cancel()
+        awaitingPlaybackStart = false
         currentIndex = 0
         currentTrack = nil
         currentRadioStation = station
@@ -225,7 +258,7 @@ final class PlaybackController: ObservableObject {
     func skipNext() {
         guard !queue.isEmpty else { return }
         if let nextIndex = nextAvailableIndex(after: currentIndex, wrapping: repeatMode == .all) {
-            play(track: queue[nextIndex], in: queue)
+            playQueueItem(at: nextIndex)
         }
     }
 
@@ -239,7 +272,7 @@ final class PlaybackController: ObservableObject {
             engine.seek(to: 0)
             return
         }
-        play(track: queue[previousIndex], in: queue)
+        playQueueItem(at: previousIndex)
     }
 
     func performMediaCommand(_ command: MediaKeyCommand) {
@@ -266,9 +299,7 @@ final class PlaybackController: ObservableObject {
         case .paused:
             resumePlayback()
         default:
-            if let currentTrack {
-                play(track: currentTrack, in: queue.isEmpty ? [currentTrack] : queue)
-            }
+            if currentTrack != nil { playQueueItem(at: currentIndex) }
         }
     }
 
@@ -282,8 +313,8 @@ final class PlaybackController: ObservableObject {
     /// Completes the single reconciliation attempt requested by playback. AppState
     /// calls this after its queued scan has either refreshed the track or established
     /// that the containing folder cannot currently be read.
-    func completeUnavailableFileRecovery(folderUnavailable: Bool) {
-        guard let pending = pendingFileRecovery else { return }
+    func completeUnavailableFileRecovery(requestID: UUID, folderUnavailable: Bool) {
+        guard let pending = pendingFileRecovery, pending.requestID == requestID else { return }
         pendingFileRecovery = nil
         isRecoveringUnavailableFile = false
 
@@ -292,11 +323,10 @@ final class PlaybackController: ObservableObject {
            refreshed.isAvailable,
            let url = URL(string: refreshed.fileURL),
            fileExists(url) {
-            startPlayback(
-                track: refreshed,
-                in: pending.tracks,
-                shouldIncrementPlayCount: pending.shouldIncrementPlayCount
-            )
+            let reuse = pending.reuseQueue && queue.indices.contains(pending.index)
+                && queue[pending.index].hasSameIdentity(as: refreshed)
+            startPlayback(track: refreshed, in: reuse ? queue : pending.tracks,
+                          index: pending.index, reuseQueue: reuse)
             return
         }
 
@@ -313,7 +343,7 @@ final class PlaybackController: ObservableObject {
     private func beginFileRecovery(
         track: Track,
         tracks: [Track],
-        shouldIncrementPlayCount: Bool
+        index: Int, reuseQueue: Bool
     ) {
         guard !isRecoveringUnavailableFile else { return }
         guard let unavailableFileRecoveryHandler else {
@@ -322,13 +352,14 @@ final class PlaybackController: ObservableObject {
             return
         }
 
-        pendingFileRecovery = PendingFileRecovery(
+        let pending = PendingFileRecovery(
             track: track,
             tracks: tracks.isEmpty ? [track] : tracks,
-            shouldIncrementPlayCount: shouldIncrementPlayCount
+            index: index, reuseQueue: reuseQueue
         )
+        pendingFileRecovery = pending
         isRecoveringUnavailableFile = true
-        unavailableFileRecoveryHandler(track)
+        unavailableFileRecoveryHandler(track, pending.requestID)
     }
 
     private func refreshedTrack(for track: Track) -> Track? {
@@ -336,27 +367,21 @@ final class PlaybackController: ObservableObject {
         return try? db.read { db in try Track.fetchOne(db, key: id) }
     }
 
-    private func refreshedQueue(_ tracks: [Track]) -> [Track] {
-        guard let byID = try? persistedTracks(with: Set(tracks.compactMap(\.dbId))) else { return tracks }
-        return tracks.map { track in track.dbId.flatMap { byID[$0] } ?? track }
-    }
-
-    private func persistedTracks(with ids: Set<Int64>) throws -> [Int64: Track] {
-        guard !ids.isEmpty else { return [:] }
-        // Refresh the queue in one read transaction, staying below SQLite's
-        // parameter limit even when playing the entire Songs list.
-        let keys = Array(ids)
-        return try db.read { db in
-            var records: [Int64: Track] = [:]
-            let batchSize = 900
-            for offset in stride(from: 0, to: keys.count, by: batchSize) {
-                let batch = keys[offset...].prefix(batchSize)
-                for track in try Track.fetchAll(db, keys: batch) {
-                    if let id = track.dbId { records[id] = track }
-                }
+    private nonisolated static func persistedTracks(in db: DatabaseManager, for tracks: [Track]) async throws -> [Int64: Track] {
+        let ids = Array(Set(tracks.compactMap(\.dbId)))
+        var records: [Int64: Track] = [:]
+        // Release the single database queue between batches so a pending Next can read immediately.
+        let batchSize = 400
+        for offset in stride(from: 0, to: ids.count, by: batchSize) {
+            try Task.checkCancellation()
+            let batch = ids[offset...].prefix(batchSize)
+            let rows = try db.read { try Track.fetchAll($0, keys: batch) }
+            for track in rows {
+                if let id = track.dbId { records[id] = track }
             }
-            return records
+            await Task.yield()
         }
+        return records
     }
 
     private func shouldAcceptMediaCommand(_ command: MediaKeyCommand) -> Bool {
@@ -394,9 +419,7 @@ final class PlaybackController: ObservableObject {
                 lastFMScrobbler?.playbackDidResume(position: engine.currentTime)
             }
         default:
-            if let currentTrack {
-                play(track: currentTrack, in: queue.isEmpty ? [currentTrack] : queue)
-            }
+            if currentTrack != nil { playQueueItem(at: currentIndex) }
         }
     }
 
@@ -407,7 +430,12 @@ final class PlaybackController: ObservableObject {
         } else {
             queue.insert(contentsOf: tracks, at: min(currentIndex + 1, queue.count))
         }
-        insertIntoUnshuffledQueueNext(tracks)
+        if let positions = originalPositions {
+            let position = min(originalIndex + 1, positions.count)
+            var updated = positions.map { $0 >= position ? $0 + tracks.count : $0 }
+            updated.insert(contentsOf: position..<(position + tracks.count), at: min(currentIndex + 1, positions.count))
+            originalPositions = updated
+        }
         configurePreparedNextItem()
     }
 
@@ -418,7 +446,7 @@ final class PlaybackController: ObservableObject {
         } else {
             queue.append(contentsOf: tracks)
         }
-        unshuffledQueue?.append(contentsOf: tracks)
+        originalPositions?.append(contentsOf: (queue.count - tracks.count)..<queue.count)
         configurePreparedNextItem()
     }
 
@@ -430,10 +458,12 @@ final class PlaybackController: ObservableObject {
         }
 
         if isShuffled {
-            unshuffledQueue = queue
-            queue = shuffledQueue(from: queue, keeping: currentTrack)
-        } else {
-            restoreUnshuffledQueue()
+            shuffleKeepingCurrent()
+        } else if let positions = originalPositions {
+            let restoredIndex = originalIndex
+            queue = positions.indices.sorted { positions[$0] < positions[$1] }.map { queue[$0] }
+            currentIndex = restoredIndex
+            originalPositions = nil
         }
         configurePreparedNextItem()
     }
@@ -449,46 +479,12 @@ final class PlaybackController: ObservableObject {
         }
     }
 
-    private func shuffledQueue(from tracks: [Track], keeping current: Track?) -> [Track] {
-        var shuffled = tracks
-        if let current,
-           let idx = shuffled.firstIndex(where: { $0.hasSameIdentity(as: current) }) {
-            shuffled.remove(at: idx)
-            shuffled.shuffle()
-            shuffled.insert(current, at: 0)
-            currentIndex = 0
-        } else {
-            shuffled.shuffle()
-        }
-        return shuffled
+    private func shuffleKeepingCurrent() {
+        let indices = [currentIndex] + queue.indices.filter { $0 != currentIndex }.shuffled()
+        originalPositions = indices
+        queue = indices.map { queue[$0] }
+        currentIndex = 0
     }
-
-    private func restoreUnshuffledQueue() {
-        guard let restoredQueue = unshuffledQueue else { return }
-        queue = restoredQueue
-        if let currentTrack,
-           let restoredIndex = queue.firstIndex(where: { $0.hasSameIdentity(as: currentTrack) }) {
-            currentIndex = restoredIndex
-        } else {
-            currentIndex = min(currentIndex, max(queue.count - 1, 0))
-        }
-        unshuffledQueue = nil
-    }
-
-    private func insertIntoUnshuffledQueueNext(_ tracks: [Track]) {
-        guard !tracks.isEmpty, var restoredQueue = unshuffledQueue else { return }
-        let insertIndex: Int
-        if let currentTrack,
-           let restoredCurrentIndex = restoredQueue.firstIndex(where: { $0.hasSameIdentity(as: currentTrack) }) {
-            insertIndex = min(restoredCurrentIndex + 1, restoredQueue.count)
-        } else {
-            insertIndex = min(currentIndex + 1, restoredQueue.count)
-        }
-        restoredQueue.insert(contentsOf: tracks, at: insertIndex)
-        unshuffledQueue = restoredQueue
-    }
-
-    // MARK: - Gapless playback
 
     private static func loadGaplessPlaybackSetting(db: DatabaseManager) -> Bool {
         let value = try? db.read { db in
@@ -509,7 +505,9 @@ final class PlaybackController: ObservableObject {
 
     private func nextTrackAfterCurrent() -> Track? {
         guard !queue.isEmpty, repeatMode != .one else { return nil }
-        return nextAvailableIndex(after: currentIndex, wrapping: repeatMode == .all).map { queue[$0] }
+        guard let index = nextAvailableIndex(after: currentIndex, wrapping: repeatMode == .all) else { return nil }
+        let next = refreshedTrack(for: queue[index]) ?? queue[index]
+        return next.isAvailable ? next : nil
     }
 
     private func nextAvailableIndex(after index: Int, wrapping: Bool) -> Int? {
@@ -544,12 +542,14 @@ final class PlaybackController: ObservableObject {
             return
         }
 
+        guard let nextIndex = nextAvailableIndex(after: currentIndex, wrapping: repeatMode == .all) else { return }
         currentTrack = nextTrack
-        currentIndex = queue.firstIndex(where: { $0.hasSameIdentity(as: nextTrack) }) ?? currentIndex
-        isPlaying = true
-        lastFMScrobbler?.trackDidStart(nextTrack, position: engine.currentTime)
-        persistSession()
-        incrementPlayCount(for: nextTrack)
+        currentIndex = nextIndex
+        lastFMScrobbler?.playbackDidStop()
+        awaitingPlaybackStart = true
+        isPlaying = engine.state == .playing
+        isLoading = engine.state == .loading
+        confirmPlaybackStart()
         configurePreparedNextItem()
     }
 
@@ -649,18 +649,37 @@ final class PlaybackController: ObservableObject {
         return albumTracks
     }
 
-    func refreshPersistedTracks() {
-        let trackIds = Set((queue + (unshuffledQueue ?? []) + [currentTrack].compactMap { $0 }).compactMap(\.dbId))
-        guard !trackIds.isEmpty else { return }
-        guard let byId = try? persistedTracks(with: trackIds) else { return }
-
-        queue = queue.compactMap { track in track.dbId.flatMap { byId[$0] } }
-        unshuffledQueue = unshuffledQueue?.compactMap { track in track.dbId.flatMap { byId[$0] } }
-        if let currentId = currentTrack?.dbId {
-            currentTrack = byId[currentId]
-            currentIndex = queue.firstIndex { $0.dbId == currentId } ?? min(currentIndex, max(queue.count - 1, 0))
+    func refreshPersistedTracks(removeDeleted: Bool = true) {
+        queueRefresh?.cancel()
+        guard !queue.isEmpty else { return }
+        let snapshot = queue
+        queueRefresh = Task { [weak self, db] in
+            guard !Task.isCancelled else { return }
+            let rows = try? await Self.persistedTracks(in: db, for: snapshot)
+            guard !Task.isCancelled, let self, let rows else { return }
+            let selected = currentIndex
+            let requestedIDs = Set(snapshot.compactMap(\.dbId))
+            let retained = queue.indices.filter { index in
+                guard removeDeleted, let id = self.queue[index].dbId else { return true }
+                return !requestedIDs.contains(id) || rows[id] != nil
+            }
+            if let positions = originalPositions, retained.count != queue.count {
+                let kept = retained.map { positions[$0] }
+                let ranks = Dictionary(uniqueKeysWithValues: kept.sorted().enumerated().map { ($1, $0) })
+                originalPositions = kept.compactMap { ranks[$0] }
+            }
+            queue = retained.map { index in
+                let item = self.queue[index]
+                return item.dbId.flatMap { rows[$0] } ?? item
+            }
+            currentIndex = retained.firstIndex(of: selected) ?? min(selected, max(queue.count - 1, 0))
+            if let id = currentTrack?.dbId, requestedIDs.contains(id) {
+                currentTrack = rows[id] ?? (removeDeleted ? nil : currentTrack)
+            }
+            if gaplessPlaybackEnabled, preparedNextTrack != nextTrackAfterCurrent() {
+                configurePreparedNextItem()
+            }
         }
-        configurePreparedNextItem()
     }
 
     // MARK: - Auto-advance
@@ -676,7 +695,9 @@ final class PlaybackController: ObservableObject {
                 guard let self, state == self.engine.state else { return }
                 self.isPlaying = (state == .playing)
                 self.isLoading = (state == .loading)
+                if state == .playing { self.confirmPlaybackStart() }
                 if case let .error(message) = state {
+                    self.awaitingPlaybackStart = false
                     self.failedRadioStation = self.currentRadioStation
                     self.playbackError = message
                 }
@@ -689,7 +710,6 @@ final class PlaybackController: ObservableObject {
 
     private func subscribeToEngineTransitions() {
         engine.itemTransitionPublisher
-            .receive(on: DispatchQueue.main)
             .sink { [weak self] in
                 self?.handlePreparedItemTransition()
             }
@@ -792,16 +812,9 @@ final class PlaybackController: ObservableObject {
     private func handleTrackFinished() {
         switch repeatMode {
         case .one:
-            if let track = currentTrack { play(track: track, in: queue) }
+            if currentTrack != nil { playQueueItem(at: currentIndex) }
         case .all, .off:
             skipNext()
         }
-    }
-}
-
-private extension Array where Element == Track {
-    func hasSameTrackOrder(as other: [Track]) -> Bool {
-        guard count == other.count else { return false }
-        return zip(self, other).allSatisfy { $0.hasSameIdentity(as: $1) }
     }
 }

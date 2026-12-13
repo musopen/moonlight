@@ -10,6 +10,7 @@ import Combine
 import Foundation
 import OSLog
 
+@MainActor
 final class AVFoundationPlayer: NSObject, PlaybackEngine, AirPlayRouteProviding, AudioLevelProviding {
     private let player = AVQueuePlayer()
     private var timeObserver: Any?
@@ -68,6 +69,7 @@ final class AVFoundationPlayer: NSObject, PlaybackEngine, AirPlayRouteProviding,
         audioOutputDeviceUniqueIDSubject.send(player.audioOutputDeviceUniqueID)
 
         player.publisher(for: \.isExternalPlaybackActive, options: [.initial, .new])
+            .receive(on: DispatchQueue.main)
             .sink { [weak self] isActive in
                 RouteVolumeDiagnostics.log("AVPlayer externalPlaybackActive changed: \(isActive)")
                 self?.externalPlaybackActiveSubject.send(isActive)
@@ -75,6 +77,7 @@ final class AVFoundationPlayer: NSObject, PlaybackEngine, AirPlayRouteProviding,
             .store(in: &cancellables)
 
         player.publisher(for: \.audioOutputDeviceUniqueID, options: [.initial, .new])
+            .receive(on: DispatchQueue.main)
             .sink { [weak self] deviceUID in
                 RouteVolumeDiagnostics.log("AVPlayer audioOutputDeviceUniqueID changed: \(deviceUID ?? "nil")")
                 self?.audioOutputDeviceUniqueIDSubject.send(deviceUID)
@@ -106,17 +109,18 @@ final class AVFoundationPlayer: NSObject, PlaybackEngine, AirPlayRouteProviding,
             forInterval: CMTime(seconds: 0.12, preferredTimescale: 600),
             queue: .main
         ) { [weak self] time in
-            guard let self else { return }
-            self.timeSubject.send(time.seconds)
-            self.publishAudioLevels(at: time.seconds)
+            Task { @MainActor in
+                guard let self, time.seconds.isFinite else { return }
+                self.timeSubject.send(time.seconds)
+                self.publishAudioLevels(at: time.seconds)
+            }
         }
 
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(itemDidFinish(_:)),
-            name: .AVPlayerItemDidPlayToEndTime,
-            object: nil
-        )
+        NotificationCenter.default.publisher(for: .AVPlayerItemDidPlayToEndTime)
+            .compactMap { @Sendable in $0.object as? AVPlayerItem }
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] item in self?.itemDidFinish(item) }
+            .store(in: &cancellables)
     }
 
     func play(url: URL, nextURL: URL? = nil) throws {
@@ -280,9 +284,9 @@ final class AVFoundationPlayer: NSObject, PlaybackEngine, AirPlayRouteProviding,
         guard waveformTask == nil, let url = currentURL, url.isFileURL else { return }
 
         waveformTask = Task.detached(priority: .utility) { [weak self] in
-            let levels = Self.analyzeWaveform(url: url, bucketCount: 512)
+            let levels = await Self.analyzeWaveform(url: url, bucketCount: 512)
             guard !Task.isCancelled else { return }
-            await MainActor.run {
+            await MainActor.run { [weak self] in
                 guard let self, !Task.isCancelled, self.currentURL == url else { return }
                 self.waveformLevels = levels
                 self.publishAudioLevels(at: self.currentTime)
@@ -291,7 +295,7 @@ final class AVFoundationPlayer: NSObject, PlaybackEngine, AirPlayRouteProviding,
     }
 
     private func publishAudioLevels(at time: TimeInterval) {
-        guard state == .playing, currentVolume > 0.001 else {
+        guard time.isFinite, state == .playing, currentVolume > 0.001 else {
             audioLevelsSubject.send(Array(repeating: 0, count: 32))
             return
         }
@@ -302,7 +306,7 @@ final class AVFoundationPlayer: NSObject, PlaybackEngine, AirPlayRouteProviding,
         }
 
         let duration = max(self.duration, 0.1)
-        let center = Int((time / duration) * Double(waveformLevels.count - 1))
+        let center = Int(min(1, max(0, time / duration)) * Double(waveformLevels.count - 1))
         let barCount = 32
         let half = barCount / 2
         let bars = (0..<barCount).map { index -> Float in
@@ -321,13 +325,14 @@ final class AVFoundationPlayer: NSObject, PlaybackEngine, AirPlayRouteProviding,
         }
     }
 
-    private static func analyzeWaveform(url: URL, bucketCount: Int) -> [Float] {
+    private nonisolated static func analyzeWaveform(url: URL, bucketCount: Int) async -> [Float] {
         let asset = AVURLAsset(url: url)
-        guard let track = asset.tracks(withMediaType: .audio).first else {
+        guard let track = try? await asset.loadTracks(withMediaType: .audio).first,
+              let seconds = try? await asset.load(.duration).seconds, seconds.isFinite, seconds > 0 else {
             return Array(repeating: 0, count: bucketCount)
         }
 
-        let duration = max(asset.duration.seconds, 0.1)
+        let duration = max(seconds, 0.1)
         let outputSettings: [String: Any] = [
             AVFormatIDKey: kAudioFormatLinearPCM,
             AVLinearPCMIsFloatKey: true,
@@ -350,23 +355,23 @@ final class AVFoundationPlayer: NSObject, PlaybackEngine, AirPlayRouteProviding,
             while !Task.isCancelled, let sampleBuffer = output.copyNextSampleBuffer() {
                 let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer).seconds
                 let sampleDuration = CMSampleBufferGetDuration(sampleBuffer).seconds
-                guard let blockBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { continue }
+                guard pts.isFinite, sampleDuration.isFinite, let blockBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { continue }
 
                 var length = 0
                 var dataPointer: UnsafeMutablePointer<Int8>?
-                guard CMBlockBufferGetDataPointer(blockBuffer, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &length, dataPointerOut: &dataPointer) == noErr,
+                guard CMBlockBufferGetDataPointer(blockBuffer, atOffset: 0, lengthAtOffsetOut: &length, totalLengthOut: nil, dataPointerOut: &dataPointer) == noErr,
                       let dataPointer,
                       length > 0
                 else { continue }
 
                 let sampleCount = length / MemoryLayout<Float>.size
-                let floatPointer = UnsafeRawPointer(dataPointer).assumingMemoryBound(to: Float.self)
+                let bytes = UnsafeRawPointer(dataPointer)
                 let sampleStride = max(1, sampleCount / 256)
 
                 for sampleIndex in stride(from: 0, to: sampleCount, by: sampleStride) {
                     let progress = min(0.999, max(0, (pts + sampleDuration * Double(sampleIndex) / Double(max(1, sampleCount))) / duration))
                     let bucket = min(bucketCount - 1, max(0, Int(progress * Double(bucketCount))))
-                    let sample = max(-1, min(1, Double(floatPointer[sampleIndex])))
+                    let sample = max(-1, min(1, Double(bytes.loadUnaligned(fromByteOffset: sampleIndex * MemoryLayout<Float>.size, as: Float.self))))
                     sumSquares[bucket] += sample * sample
                     sampleCounts[bucket] += 1
                 }
@@ -390,9 +395,8 @@ final class AVFoundationPlayer: NSObject, PlaybackEngine, AirPlayRouteProviding,
         }
     }
 
-    @objc private func itemDidFinish(_ notification: Notification) {
-        guard let finishedItem = notification.object as? AVPlayerItem,
-              finishedItem === currentItem else { return }
+    private func itemDidFinish(_ finishedItem: AVPlayerItem) {
+        guard finishedItem === currentItem else { return }
 
         if let nextItem = queuedNextItem {
             DispatchQueue.main.async { [weak self] in
@@ -415,7 +419,7 @@ final class AVFoundationPlayer: NSObject, PlaybackEngine, AirPlayRouteProviding,
                 self.beginWaveformAnalysisIfNeeded()
                 self.queuedNextItem = nil
                 self.queuedNextFailure = nil
-                self.stateSubject.send(.playing)
+                self.stateSubject.send(self.player.timeControlStatus == .playing ? .playing : .loading)
                 self.itemTransitionSubject.send()
             }
         } else {
@@ -423,7 +427,7 @@ final class AVFoundationPlayer: NSObject, PlaybackEngine, AirPlayRouteProviding,
         }
     }
 
-    deinit {
+    isolated deinit {
         if let observer = timeObserver {
             player.removeTimeObserver(observer)
         }

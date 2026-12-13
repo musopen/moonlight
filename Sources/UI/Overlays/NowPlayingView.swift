@@ -1256,14 +1256,14 @@ struct NowPlayingView: View {
 
             ScrollView {
                 LazyVStack(spacing: 0) {
-                    ForEach(Array(controller.queue.enumerated()), id: \.element.dbId) { index, track in
+                    ForEach(Array(controller.queue.enumerated()), id: \.offset) { index, track in
                         NowPlayingQueueRow(
                             index: index,
                             track: track,
-                            isCurrent: currentTrack?.hasSameIdentity(as: track) == true,
-                            isPlaying: currentTrack?.hasSameIdentity(as: track) == true && controller.isPlaying,
+                            isCurrent: currentTrack != nil && controller.currentIndex == index,
+                            isPlaying: controller.currentIndex == index && controller.isPlaying,
                             accentColor: accentColor,
-                            onPlay: { controller.play(track: track, in: controller.queue) }
+                            onPlay: { controller.playQueueItem(at: index) }
                         )
                     }
                 }
@@ -1439,6 +1439,7 @@ private struct NowPlayingPointerActivityReader: NSViewRepresentable {
         coordinator.detach(from: nsView.window)
     }
 
+    @MainActor
     final class Coordinator {
         var onPointerActivity: () -> Void
         var onPointerExit: () -> Void
@@ -1484,17 +1485,23 @@ private struct NowPlayingPointerActivityReader: NSViewRepresentable {
                 forName: NSWindow.didBecomeKeyNotification,
                 object: newWindow,
                 queue: .main
-            ) { [weak self] _ in
-                guard let self, self.windowContainsPointer(newWindow) else { return }
-                self.onPointerActivity()
+            ) { [weak self, weak newWindow] _ in
+                Task { @MainActor [weak self, weak newWindow] in
+                    guard let self, let newWindow, self.window === newWindow,
+                          self.windowContainsPointer(newWindow) else { return }
+                    self.onPointerActivity()
+                }
             }
 
             didResignKeyObserver = NotificationCenter.default.addObserver(
                 forName: NSWindow.didResignKeyNotification,
                 object: newWindow,
                 queue: .main
-            ) { [weak self] _ in
-                self?.onWindowInactive()
+            ) { [weak self, weak newWindow] _ in
+                Task { @MainActor [weak self, weak newWindow] in
+                    guard let self, let newWindow, self.window === newWindow else { return }
+                    self.onWindowInactive()
+                }
             }
         }
 

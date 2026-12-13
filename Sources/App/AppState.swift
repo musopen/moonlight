@@ -136,7 +136,7 @@ final class AppState: ObservableObject {
     private var sidebarCollapseStateBeforeNowPlaying: Bool?
     private var sidebarItemBeforeNowPlaying: SidebarItem?
     private var cloudSyncChangeCancellable: AnyCancellable?
-    private let playlistDuplicateAddResolver: (Int) -> PlaylistDuplicateAddResolution
+    private let playlistDuplicateAddResolver: @MainActor (Int) -> PlaylistDuplicateAddResolution
 
     convenience init() throws {
         self.init(db: try DatabaseManager(), startBackgroundTasks: true)
@@ -145,7 +145,7 @@ final class AppState: ObservableObject {
     init(
         db: DatabaseManager,
         startBackgroundTasks: Bool = false,
-        playlistDuplicateAddResolver: @escaping (Int) -> PlaylistDuplicateAddResolution = AppState.presentPlaylistDuplicateAlert
+        playlistDuplicateAddResolver: @escaping @MainActor (Int) -> PlaylistDuplicateAddResolution = AppState.presentPlaylistDuplicateAlert
     ) {
         let lastFMIntegration = LastFMIntegration(db: db)
         self.db = db
@@ -171,8 +171,8 @@ final class AppState: ObservableObject {
                 self.checkLibrary()
                 self.libraryVersion += 1
             }
-        self.playbackController.unavailableFileRecoveryHandler = { [weak self] track in
-            self?.recoverUnavailableFileForPlayback(track)
+        self.playbackController.unavailableFileRecoveryHandler = { [weak self] track, requestID in
+            self?.recoverUnavailableFileForPlayback(track, requestID: requestID)
         }
         loadSceneSettings()
         checkLibrary()
@@ -180,7 +180,6 @@ final class AppState: ObservableObject {
         refreshFolders()
         if startBackgroundTasks {
             Task {
-                await portableIdentityTagger.recoverInterruptedJobs()
                 await portableIdentityTagger.drainPending()
             }
             Task { await cloudSync.start() }
@@ -199,7 +198,7 @@ final class AppState: ObservableObject {
             startScheduledScanning()
             Task { [weak self] in
                 try? await Task.sleep(for: .seconds(1))
-                await self?.scanAllFolders(trigger: .launch)
+                self?.scanAllFolders(trigger: .launch)
             }
         }
     }
@@ -244,8 +243,9 @@ final class AppState: ObservableObject {
     // MARK: - Library scanning
 
     func refreshFolders() {
-        Task {
+        Task { [weak self, bookmarkStore] in
             let loaded = await bookmarkStore.resolvedFolders()
+            guard let self else { return }
             self.folders = loaded
             self.refreshUnavailableLibraryFolders()
             self.folderChangeMonitor.start(folders: loaded) { [weak self] url, id in
@@ -289,9 +289,9 @@ final class AppState: ObservableObject {
         guard !folderProviders.isEmpty else { return false }
 
         for provider in folderProviders {
-            provider.loadObject(ofClass: URL.self) { [weak self] url, _ in
+            _ = provider.loadObject(ofClass: URL.self) { @Sendable [weak self] url, _ in
                 guard let url else { return }
-                DispatchQueue.main.async {
+                Task { @MainActor [weak self] in
                     self?.addAndScanFolder(url)
                 }
             }
@@ -536,7 +536,7 @@ final class AppState: ObservableObject {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(30 * 60))
                 guard !Task.isCancelled else { break }
-                await self?.scanAllFolders(trigger: .scheduled)
+                self?.scanAllFolders(trigger: .scheduled)
             }
         }
     }
@@ -623,10 +623,10 @@ final class AppState: ObservableObject {
         requestedSettingsTab = .missingFiles
     }
 
-    private func recoverUnavailableFileForPlayback(_ track: Track) {
+    private func recoverUnavailableFileForPlayback(_ track: Track, requestID: UUID) {
         guard let folderId = track.folderId,
               let folder = folders.first(where: { $0.id == folderId }) else {
-            playbackController.completeUnavailableFileRecovery(folderUnavailable: true)
+            playbackController.completeUnavailableFileRecovery(requestID: requestID, folderUnavailable: true)
             return
         }
 
@@ -638,6 +638,7 @@ final class AppState: ObservableObject {
         ) { [weak self] summary in
             guard let self else { return }
             self.playbackController.completeUnavailableFileRecovery(
+                requestID: requestID,
                 folderUnavailable: summary?.failed != false
             )
         }

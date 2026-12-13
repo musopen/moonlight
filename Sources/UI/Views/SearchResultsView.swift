@@ -123,7 +123,7 @@ struct MusicSearchResults {
     static func fetch(_ text: String, from database: DatabaseManager) async throws -> Self {
         guard let query = MusicSearchQuery(text) else { return Self() }
         // GRDB schedules this read on its database queue without blocking the UI.
-        return try await database.dbQueue.read { db in
+        return try await database.dbQueue.read { @Sendable db in
             try Self(
                 albums: SearchResultsQuery.albums(matching: query, in: db),
                 tracks: SearchResultsQuery.tracks(matching: query, in: db)

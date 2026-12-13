@@ -227,7 +227,7 @@ struct HelpCenterView: View {
         }
         .background(Color.bgBase)
         .preferredColorScheme(appState.selectedTheme.colorScheme)
-        .onChange(of: searchText) { _ in
+        .onChange(of: searchText) {
             guard !displayedArticles.contains(where: { $0.id == selectedArticleID }),
                   let first = displayedArticles.first else { return }
             selectedArticleID = first.id

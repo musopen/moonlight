@@ -7,7 +7,7 @@
 import Foundation
 import GRDB
 
-final class DatabaseManager: @unchecked Sendable {
+final class DatabaseManager: Sendable {
     let dbQueue: DatabaseQueue
 
     init(path: String? = nil) throws {

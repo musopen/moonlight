@@ -16,6 +16,7 @@ enum PlaybackVolumeMode: Equatable {
     case unavailableRouteVolume
 }
 
+@MainActor
 protocol RouteVolumeControlling: AnyObject {
     var currentVolume: Float? { get }
     var volumePublisher: AnyPublisher<Float, Never> { get }
@@ -300,7 +301,7 @@ final class CoreAudioRouteVolumeController: RouteVolumeControlling {
         )
     }
 
-    deinit {
+    isolated deinit {
         deactivate()
     }
 }

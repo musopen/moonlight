@@ -46,31 +46,12 @@ struct PlaylistDetailView: View {
                 .playlistDropTarget(isTargeted: $isDropTargeted, onDrop: handleDrop)
                 .overlay(dropOverlay)
             } else {
-                SongsNSTableView(
-                    tracks: tracks,
-                    currentTrackID: controller.currentTrack?.dbId,
-                    isPlaying: controller.isPlaying,
-                    selection: $selection,
-                    columnLayout: $columnLayout,
-                    sortOrder: $sortOrder,
-                    appState: appState,
-                    controller: controller,
-                    rowIDs: isSmartPlaylist ? tracks.compactMap(\.dbId) : entries.map(\.id),
-                    allowsSorting: false,
-                    onReorder: isSmartPlaylist ? nil : { entryIDs, row in
-                        appState.reorderPlaylistEntries(entryIDs, inPlaylist: playlistId, toRow: row)
-                    },
-                    onInsert: isSmartPlaylist ? nil : { trackIDs, row in
-                        appState.insertTrackIds(trackIDs, intoPlaylist: playlistId, atRow: row)
-                    },
-                    onRequestRemove: isSmartPlaylist ? nil : requestEntryRemoval,
-                    dragSourcePlaylistID: isSmartPlaylist ? nil : playlistId
-                )
+                songTable
                 .overlay(dropOverlay)
             }
         }
-        .task(id: playlistId) { await loadData() }
-        .onChange(of: appState.libraryVersion) { _, _ in Task { await loadData() } }
+        .task(id: playlistId) { loadData() }
+        .onChange(of: appState.libraryVersion) { _, _ in loadData() }
         .alert("Remove from Playlist?", isPresented: Binding(
             get: { !pendingRemovalEntryIDs.isEmpty },
             set: { if !$0 { pendingRemovalEntryIDs = [] } }
@@ -85,6 +66,29 @@ struct PlaylistDetailView: View {
             let count = pendingRemovalEntryIDs.count
             Text("Remove \(count) track\(count == 1 ? "" : "s") from this playlist? The music files will remain in your library.")
         }
+    }
+
+    private var songTable: some View {
+        SongsNSTableView(
+            tracks: tracks,
+            currentTrackID: controller.currentTrack?.dbId,
+            isPlaying: controller.isPlaying,
+            selection: $selection,
+            columnLayout: $columnLayout,
+            sortOrder: $sortOrder,
+            appState: appState,
+            controller: controller,
+            rowIDs: isSmartPlaylist ? tracks.compactMap(\.dbId) : entries.map(\.id),
+            allowsSorting: false,
+            onReorder: isSmartPlaylist ? nil : { entryIDs, row in
+                appState.reorderPlaylistEntries(entryIDs, inPlaylist: playlistId, toRow: row)
+            },
+            onInsert: isSmartPlaylist ? nil : { trackIDs, row in
+                appState.insertTrackIds(trackIDs, intoPlaylist: playlistId, atRow: row)
+            },
+            onRequestRemove: isSmartPlaylist ? nil : { ids in requestEntryRemoval(ids) },
+            dragSourcePlaylistID: isSmartPlaylist ? nil : playlistId
+        )
     }
 
     @ViewBuilder
@@ -108,7 +112,7 @@ struct PlaylistDetailView: View {
         }
     }
 
-    private func loadData() async {
+    private func loadData() {
         playlist = try? appState.db.read { db in try Playlist.fetchOne(db, key: playlistId) }
         guard let playlist else {
             entries = []

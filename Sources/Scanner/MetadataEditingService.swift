@@ -13,7 +13,7 @@ enum MetadataEditingError: LocalizedError {
     case unsupportedFormat(String)
     case missingFile(URL)
     case securityScopeDenied(URL)
-    case backupFailed(URL)
+    case changedDuringSave(URL)
     case restoreFailed(URL)
 
     var errorDescription: String? {
@@ -24,10 +24,10 @@ enum MetadataEditingError: LocalizedError {
             "File does not exist: \(url.path)"
         case .securityScopeDenied(let url):
             "Moonlight does not have write access to \(url.path)"
-        case .backupFailed(let url):
-            "Could not create a backup before editing \(url.lastPathComponent)"
+        case .changedDuringSave(let url):
+            "\(url.lastPathComponent) changed during the save. Reload the file and try again."
         case .restoreFailed(let url):
-            "Save failed and Moonlight could not restore \(url.lastPathComponent) from backup"
+            "The file changed but the library could not be updated. The original is saved at \(url.path)."
         }
     }
 }
@@ -88,7 +88,6 @@ actor MetadataEditingService {
 
             do {
                 try await apply(patch, to: url)
-                try await refreshDatabaseTrack(for: url, artworkEdit: patch.artwork)
                 results.append(TagEditResult(fileURL: track.fileURL, status: .saved))
             } catch {
                 results.append(TagEditResult(fileURL: track.fileURL, status: .failed(error.localizedDescription)))
@@ -108,26 +107,53 @@ actor MetadataEditingService {
         }
 
         try await withScopedAccess(to: url) {
-            let backupURL = try makeBackup(for: url)
+            let files = FileManager.default
+            let directory = url.deletingLastPathComponent()
+            let staged = directory.appendingPathComponent(".moonlight-\(UUID().uuidString).\(ext)")
+            let backup = directory.appendingPathComponent(".moonlight-backup-\(UUID().uuidString).bak")
+            let original = try FileVersion(url)
+            defer { try? files.removeItem(at: staged) }
+            try files.copyItem(at: url, to: staged)
+            let before = try MetadataTagFileWriter.rawProperties(in: staged)
+            try MetadataTagFileWriter.apply(patch, to: staged)
+            let after = try MetadataTagFileWriter.rawProperties(in: staged)
+            try MetadataTagFileWriter.verify(patch, url: staged, before: before, after: after)
+            let meta = try await MetadataExtractor.extract(from: staged)
+            let edited = try FileVersion(staged)
+            try Task.checkCancellation()
+            guard try FileVersion(url) == original else { throw MetadataEditingError.changedDuringSave(url) }
+            _ = try files.replaceItemAt(url, withItemAt: staged, backupItemName: backup.lastPathComponent,
+                                        options: [.withoutDeletingBackupItem, .usingNewMetadataOnly])
             do {
-                let before = try MetadataTagFileWriter.rawProperties(in: url)
-                try MetadataTagFileWriter.apply(patch, to: url)
-                let after = try MetadataTagFileWriter.rawProperties(in: url)
-                try MetadataTagFileWriter.verify(patch, url: url, before: before, after: after)
-                try? FileManager.default.removeItem(at: backupURL)
+                try refreshDatabaseTrack(for: url, meta: meta, artworkEdit: patch.artwork)
+                try? files.removeItem(at: backup)
             } catch {
                 do {
-                    try restoreBackup(backupURL, to: url)
+                    // Do not undo an external editor's newer write.
+                    guard try FileVersion(url) == edited else { throw MetadataEditingError.restoreFailed(backup) }
+                    _ = try files.replaceItemAt(url, withItemAt: backup, options: .usingNewMetadataOnly)
                 } catch {
-                    throw MetadataEditingError.restoreFailed(url)
+                    throw MetadataEditingError.restoreFailed(backup)
                 }
                 throw error
             }
         }
     }
 
-    private func refreshDatabaseTrack(for url: URL, artworkEdit: ArtworkEdit) async throws {
-        let meta = try await MetadataExtractor.extract(from: url)
+    private struct FileVersion: Equatable {
+        let inode: NSNumber?
+        let size: NSNumber?
+        let modified: Date?
+
+        init(_ url: URL) throws {
+            let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+            inode = attributes[.systemFileNumber] as? NSNumber
+            size = attributes[.size] as? NSNumber
+            modified = attributes[.modificationDate] as? Date
+        }
+    }
+
+    private func refreshDatabaseTrack(for url: URL, meta: ExtractedMetadata, artworkEdit: ArtworkEdit) throws {
         let attrs = try? url.resourceValues(forKeys: [
             .fileSizeKey,
             .contentModificationDateKey,
@@ -207,6 +233,7 @@ actor MetadataEditingService {
                 url.absoluteString
             ])
 
+            guard db.changesCount == 1 else { throw MetadataEditingError.changedDuringSave(url) }
             if let artworkId {
                 if artworkId > 0 {
                     try db.execute(sql: """
@@ -229,7 +256,7 @@ actor MetadataEditingService {
         }
     }
 
-    private func withScopedAccess<T>(to fileURL: URL, _ body: () throws -> T) async throws -> T {
+    private func withScopedAccess<T>(to fileURL: URL, _ body: () async throws -> T) async throws -> T {
         let scopedURL = await scopedFolderURL(for: fileURL) ?? fileURL
         let didStartAccess = scopedURL.startAccessingSecurityScopedResource()
         guard didStartAccess || FileManager.default.isWritableFile(atPath: fileURL.path) else {
@@ -240,7 +267,7 @@ actor MetadataEditingService {
                 scopedURL.stopAccessingSecurityScopedResource()
             }
         }
-        return try body()
+        return try await body()
     }
 
     private func scopedFolderURL(for fileURL: URL) async -> URL? {
@@ -249,28 +276,5 @@ actor MetadataEditingService {
             .map(\.url)
             .filter { fileURL.standardizedFileURL.path.hasPrefix($0.standardizedFileURL.path + "/") }
             .max { $0.path.count < $1.path.count }
-    }
-
-    private func makeBackup(for url: URL) throws -> URL {
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-            .appendingPathComponent("Moonlight", isDirectory: true)
-            .appendingPathComponent("TagBackups", isDirectory: true)
-        try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
-
-        let backupURL = base.appendingPathComponent("\(UUID().uuidString)-\(url.lastPathComponent)")
-        do {
-            try FileManager.default.copyItem(at: url, to: backupURL)
-            return backupURL
-        } catch {
-            throw MetadataEditingError.backupFailed(url)
-        }
-    }
-
-    private func restoreBackup(_ backupURL: URL, to originalURL: URL) throws {
-        if FileManager.default.fileExists(atPath: originalURL.path) {
-            try FileManager.default.removeItem(at: originalURL)
-        }
-        try FileManager.default.copyItem(at: backupURL, to: originalURL)
-        try? FileManager.default.removeItem(at: backupURL)
     }
 }

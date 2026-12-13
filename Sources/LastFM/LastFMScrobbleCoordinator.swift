@@ -70,30 +70,38 @@ final class LastFMScrobbleCoordinator {
 
     private let db: DatabaseManager
     private let apiClient: LastFMAPIProviding
-    private let sessionStore: LastFMSessionStoring
+    private var session: LastFMSession?
+    private var nowPlayingTask: Task<Void, Never>?
     private let dateProvider: () -> Date
     private let uptimeProvider: () -> TimeInterval
     private var currentPlay: CurrentPlay?
+    // Keep only local IDs outside SQLite so a locked database cannot prevent recovery.
+    private var receiptURL: URL? {
+        let path = db.dbQueue.path
+        guard !path.isEmpty, path != ":memory:" else { return nil }
+        return URL(fileURLWithPath: path).appendingPathExtension("lastfm-receipt")
+    }
+    private var pendingDeletion: [String] = []
     private var drainTask: Task<Void, Never>?
     private var scheduledRetryTask: Task<Void, Never>?
 
     init(
         db: DatabaseManager,
         apiClient: LastFMAPIProviding,
-        sessionStore: LastFMSessionStoring,
+        session: LastFMSession? = nil,
         dateProvider: @escaping () -> Date = Date.init,
         uptimeProvider: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     ) {
         self.db = db
         self.apiClient = apiClient
-        self.sessionStore = sessionStore
+        self.session = session
         self.dateProvider = dateProvider
         self.uptimeProvider = uptimeProvider
     }
 
     func trackDidStart(_ track: Track, position: TimeInterval) {
         currentPlay = nil
-        guard let session = try? sessionStore.loadSession(),
+        guard let session,
               let metadata = LastFMTrackMetadata(track: track)
         else { return }
 
@@ -145,32 +153,73 @@ final class LastFMScrobbleCoordinator {
         currentPlay = nil
     }
 
-    func sessionDidBecomeAvailable() {
+    func sessionDidBecomeAvailable(_ session: LastFMSession) {
+        sessionDidBecomeInvalid()
+        self.session = session
         drainOutbox()
     }
 
     func sessionDidBecomeInvalid() {
+        session = nil
+        nowPlayingTask?.cancel()
+        nowPlayingTask = nil
         currentPlay = nil
+        // A request already in flight may still return a successful response.
+        // Let it record the result before a reconnected session reads the queue.
         drainTask?.cancel()
-        drainTask = nil
         scheduledRetryTask?.cancel()
         scheduledRetryTask = nil
     }
 
-    func disconnectAndClear() {
+    func disconnectAndClear() throws {
         sessionDidBecomeInvalid()
-        try? db.write { db in
+        try db.write { db in
             try db.execute(sql: "DELETE FROM lastfm_scrobble_outbox")
+        }
+        pendingDeletion.removeAll()
+        try removeReceipt()
+    }
+
+    private func removeReceipt() throws {
+        guard let receiptURL else { return }
+        do {
+            try FileManager.default.removeItem(at: receiptURL)
+        } catch CocoaError.fileNoSuchFile {
+            // A prior cleanup may already have removed it.
         }
     }
 
+    private func finishPendingDeletion() throws {
+        if pendingDeletion.isEmpty {
+            guard let receiptURL else { return }
+            do {
+                let data = try Data(contentsOf: receiptURL)
+                pendingDeletion = try JSONDecoder().decode([String].self, from: data)
+            } catch CocoaError.fileReadNoSuchFile {
+                return
+            }
+        } else if let receiptURL {
+            do {
+                try JSONEncoder().encode(pendingDeletion).write(to: receiptURL, options: .atomic)
+            } catch {
+                // Still try the database. Retain the IDs in memory if both writes fail.
+                NSLog("Moonlight: unable to save the Last.fm delivery receipt.")
+            }
+        }
+
+        // Repeating this deletion after a crash is safe, including after SQLite committed.
+        _ = try db.write { try LastFMOutboxEntry.deleteAll($0, keys: pendingDeletion) }
+        pendingDeletion.removeAll()
+        try removeReceipt()
+    }
+
     private func enqueueCurrentPlayIfEligible() {
-        guard var currentPlay,
+        guard let session, var currentPlay,
               currentPlay.accumulator.isEligible,
               !currentPlay.hasEnteredOutbox
         else { return }
 
-        let entry = LastFMOutboxEntry(scrobble: currentPlay.scrobble, now: dateProvider())
+        let entry = LastFMOutboxEntry(scrobble: currentPlay.scrobble, username: session.username, now: dateProvider())
         do {
             try db.write { db in try entry.insert(db) }
             currentPlay.hasEnteredOutbox = true
@@ -182,11 +231,13 @@ final class LastFMScrobbleCoordinator {
     }
 
     private func sendNowPlaying(_ metadata: LastFMTrackMetadata, sessionKey: String) {
-        Task { [weak self] in
-            guard let self else { return }
+        nowPlayingTask?.cancel()
+        nowPlayingTask = Task { [weak self] in
+            guard let self, !Task.isCancelled else { return }
             do {
                 try await apiClient.updateNowPlaying(sessionKey: sessionKey, track: metadata)
             } catch let error as LastFMAPIError where error.requiresReauthentication {
+                guard !Task.isCancelled else { return }
                 onSessionInvalidated?()
             } catch {
                 // Last.fm explicitly says failed Now Playing requests must not be retried.
@@ -195,22 +246,31 @@ final class LastFMScrobbleCoordinator {
     }
 
     private func drainOutbox() {
-        guard drainTask == nil else { return }
+        guard session != nil, drainTask == nil else { return }
         scheduledRetryTask?.cancel()
         scheduledRetryTask = nil
         drainTask = Task { [weak self] in
             guard let self else { return }
             await drainOutboxLoop()
             drainTask = nil
+            if Task.isCancelled { drainOutbox() }
         }
     }
 
     private func drainOutboxLoop() async {
+        guard !Task.isCancelled else { return }
+        do {
+            try finishPendingDeletion()
+        } catch {
+            scheduleRetry(after: 30)
+            return
+        }
         while !Task.isCancelled {
-            guard let session = try? sessionStore.loadSession() else { return }
+            guard let session else { return }
             let now = dateProvider()
             let entries = (try? db.read { db in
                 try LastFMOutboxEntry
+                    .filter(Column("username") == session.username)
                     .filter(Column("next_attempt_at") <= now)
                     .order(Column("created_at"), Column("id"))
                     .limit(50)
@@ -227,8 +287,8 @@ final class LastFMScrobbleCoordinator {
                     sessionKey: session.key,
                     scrobbles: entries.map(\.scrobble)
                 )
-                delete(entries)
             } catch let error as LastFMAPIError {
+                guard !Task.isCancelled else { return }
                 if error.requiresReauthentication {
                     onSessionInvalidated?()
                     return
@@ -238,19 +298,19 @@ final class LastFMScrobbleCoordinator {
                     scheduleNextRetryIfNeeded()
                     return
                 }
-                delete(entries)
             } catch {
+                guard !Task.isCancelled else { return }
                 reschedule(entries)
                 scheduleNextRetryIfNeeded()
                 return
             }
-        }
-    }
 
-    private func delete(_ entries: [LastFMOutboxEntry]) {
-        try? db.write { db in
-            for entry in entries {
-                try LastFMOutboxEntry.deleteOne(db, key: entry.id)
+            pendingDeletion = entries.map(\.id)
+            do {
+                try finishPendingDeletion()
+            } catch {
+                if !Task.isCancelled { scheduleRetry(after: 30) }
+                return
             }
         }
     }
@@ -269,15 +329,20 @@ final class LastFMScrobbleCoordinator {
     }
 
     private func scheduleNextRetryIfNeeded() {
-        guard scheduledRetryTask == nil else { return }
+        guard let session, scheduledRetryTask == nil else { return }
         let nextAttempt = try? db.read { db in
             try Date.fetchOne(
                 db,
-                sql: "SELECT MIN(next_attempt_at) FROM lastfm_scrobble_outbox"
+                sql: "SELECT MIN(next_attempt_at) FROM lastfm_scrobble_outbox WHERE username = ?",
+                arguments: [session.username]
             )
         }
         guard let nextAttempt else { return }
-        let delay = max(1, nextAttempt.timeIntervalSince(dateProvider()))
+        scheduleRetry(after: max(1, nextAttempt.timeIntervalSince(dateProvider())))
+    }
+
+    private func scheduleRetry(after delay: TimeInterval) {
+        scheduledRetryTask?.cancel()
         scheduledRetryTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(delay))
             guard !Task.isCancelled, let self else { return }

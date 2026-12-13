@@ -9,7 +9,7 @@ import Foundation
 import GRDB
 
 /// The reviewed snapshot is opened directly in the app bundle. No writable copy is made.
-final class ReviewedRadioCatalog: @unchecked Sendable {
+final class ReviewedRadioCatalog: Sendable {
     static let catalogName = "radio-catalog"
 
     let path: String

@@ -9,6 +9,7 @@ import Foundation
 
 @MainActor
 final class LibraryFolderChangeMonitor {
+    @MainActor
     private final class StreamBox {
         let folderId: Int64
         let url: URL
@@ -44,6 +45,7 @@ final class LibraryFolderChangeMonitor {
                     guard let info else { return }
                     let box = Unmanaged<StreamBox>.fromOpaque(info).takeUnretainedValue()
                     Task { @MainActor in
+                        guard box.stream != nil else { return }
                         box.onChange(box.url, box.folderId)
                     }
                 },
@@ -55,7 +57,7 @@ final class LibraryFolderChangeMonitor {
             )
 
             if let stream = box.stream {
-                FSEventStreamScheduleWithRunLoop(stream, CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue)
+                FSEventStreamSetDispatchQueue(stream, .main)
                 FSEventStreamStart(stream)
             }
 
@@ -74,12 +76,7 @@ final class LibraryFolderChangeMonitor {
         boxes.removeAll()
     }
 
-    deinit {
-        for box in boxes {
-            guard let stream = box.stream else { continue }
-            FSEventStreamStop(stream)
-            FSEventStreamInvalidate(stream)
-            FSEventStreamRelease(stream)
-        }
+    isolated deinit {
+        stop()
     }
 }

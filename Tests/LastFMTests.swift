@@ -84,9 +84,7 @@ final class LastFMAPIClientTests: XCTestCase {
     }
 
     func testBatchScrobbleUsesIndexedPOSTParameters() async throws {
-        var capturedRequest: URLRequest?
         let transport = LastFMStubTransport { request in
-            capturedRequest = request
             let data = Data(#"{"scrobbles":{"@attr":{"accepted":"2","ignored":"0"}}}"#.utf8)
             return (data, Self.response(for: request, statusCode: 200))
         }
@@ -105,6 +103,7 @@ final class LastFMAPIClientTests: XCTestCase {
         )
 
         XCTAssertEqual(result, LastFMSubmissionResult(accepted: 2, ignored: 0))
+        let capturedRequest = await transport.capturedRequest
         XCTAssertEqual(capturedRequest?.httpMethod, "POST")
         let body = String(data: try XCTUnwrap(capturedRequest?.httpBody), encoding: .utf8)
         XCTAssertTrue(try XCTUnwrap(body).contains("artist%5B0%5D=Artist"))
@@ -342,6 +341,105 @@ final class LastFMCoordinatorTests: XCTestCase {
         temporaryDirectory = nil
     }
 
+    func testFailedOutboxCleanupRetriesDeletionWithoutResubmitting() async throws {
+        let api = LastFMStubAPI()
+        let session = LastFMSession(username: "listener", key: "key")
+        let coordinator = LastFMScrobbleCoordinator(db: db, apiClient: api)
+        let entry = LastFMOutboxEntry(
+            scrobble: LastFMScrobble(metadata: LastFMTrackMetadata(artist: "Artist", track: "Song"), startedAt: 1),
+            username: session.username,
+            now: Date()
+        )
+        try db.write { db in
+            try entry.insert(db)
+            try db.execute(sql: """
+                CREATE TRIGGER block_cleanup BEFORE DELETE ON lastfm_scrobble_outbox
+                BEGIN SELECT RAISE(ABORT, 'temporarily busy'); END
+                """)
+        }
+        coordinator.sessionDidBecomeAvailable(session)
+        for _ in 0..<100 where api.submittedBatches.isEmpty {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(api.submittedBatches.count, 1)
+        XCTAssertEqual(try db.read { try LastFMOutboxEntry.fetchCount($0) }, 1)
+        try db.write { try $0.execute(sql: "DROP TRIGGER block_cleanup") }
+        coordinator.sessionDidBecomeAvailable(session)
+        try await waitForEmptyOutbox()
+        XCTAssertEqual(api.submittedBatches.count, 1)
+    }
+
+    func testCompletedBatchSurvivesRestartWhenDatabaseCannotBeWritten() async throws {
+        let api = LastFMStubAPI()
+        let session = LastFMSession(username: "listener", key: "key")
+        let metadata = LastFMTrackMetadata(artist: "Artist", track: "Song")
+        let entries = (1...3).map {
+            LastFMOutboxEntry(scrobble: .init(metadata: metadata, startedAt: $0),
+                              username: session.username, now: Date(timeIntervalSince1970: Double($0)))
+        }
+        let path = db.dbQueue.path
+        try db.write {
+            try entries[0].insert($0)
+            try entries[1].insert($0)
+        }
+        // Block all database writes, including any attempt to mark the batch as delivered.
+        var configuration = Configuration()
+        configuration.allowsUnsafeTransactions = true
+        let lock = try DatabaseQueue(path: path, configuration: configuration)
+        try await lock.writeWithoutTransaction { try $0.execute(sql: "BEGIN IMMEDIATE") }
+        var first: LastFMScrobbleCoordinator? = LastFMScrobbleCoordinator(db: db, apiClient: api)
+        first?.sessionDidBecomeAvailable(session)
+        for _ in 0..<100 where api.submittedBatches.isEmpty {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(api.submittedBatches, [[entries[0].scrobble, entries[1].scrobble]])
+        XCTAssertEqual(try db.read { try LastFMOutboxEntry.fetchCount($0) }, 2)
+        let receipt = URL(fileURLWithPath: path).appendingPathExtension("lastfm-receipt")
+        XCTAssertEqual(try JSONDecoder().decode([String].self, from: Data(contentsOf: receipt)),
+                       [entries[0].id, entries[1].id])
+        first?.sessionDidBecomeInvalid()
+        first = nil
+        try await lock.writeWithoutTransaction { try $0.execute(sql: "ROLLBACK") }
+        try lock.close()
+        try db.dbQueue.close()
+
+        db = try DatabaseManager(path: path)
+        try db.write { try entries[2].insert($0) }
+        let restarted = LastFMScrobbleCoordinator(db: db, apiClient: api)
+        restarted.sessionDidBecomeAvailable(session)
+        try await waitForEmptyOutbox()
+        XCTAssertEqual(api.submittedBatches, [[entries[0].scrobble, entries[1].scrobble], [entries[2].scrobble]])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: receipt.path))
+    }
+
+    func testDisconnectClearsReceiptLeftByPreviousLaunch() throws {
+        let api = LastFMStubAPI()
+        let receipt = URL(fileURLWithPath: db.dbQueue.path).appendingPathExtension("lastfm-receipt")
+        try JSONEncoder().encode([UUID().uuidString]).write(to: receipt, options: .atomic)
+        let coordinator = LastFMScrobbleCoordinator(db: db, apiClient: api)
+        try coordinator.disconnectAndClear()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: receipt.path))
+        XCTAssertTrue(api.submittedBatches.isEmpty)
+    }
+
+    func testReconnectDuringSuccessfulSubmissionDoesNotReplayBatch() async throws {
+        let api = LastFMStubAPI()
+        let session = LastFMSession(username: "listener", key: "key")
+        let coordinator = LastFMScrobbleCoordinator(db: db, apiClient: api)
+        let entry = LastFMOutboxEntry(
+            scrobble: .init(metadata: .init(artist: "Artist", track: "Song"), startedAt: 1),
+            username: session.username,
+            now: Date()
+        )
+        try db.write { try entry.insert($0) }
+        api.onFirstSubmission = {
+            coordinator.sessionDidBecomeAvailable(.init(username: session.username, key: "new"))
+        }
+        coordinator.sessionDidBecomeAvailable(session)
+        try await waitForEmptyOutbox()
+        XCTAssertEqual(api.submittedSessionKeys, ["key"])
+    }
+
     func testRetryableFailureRemainsInPersistentOutboxWithBackoff() async throws {
         let sessionStore = LastFMMemorySessionStore(
             session: LastFMSession(username: "listener", key: "session")
@@ -353,7 +451,7 @@ final class LastFMCoordinatorTests: XCTestCase {
         let coordinator = LastFMScrobbleCoordinator(
             db: db,
             apiClient: api,
-            sessionStore: sessionStore,
+            session: sessionStore.session,
             dateProvider: { now },
             uptimeProvider: { uptime }
         )
@@ -372,7 +470,7 @@ final class LastFMCoordinatorTests: XCTestCase {
         let entry = try await waitForOutboxEntry(attemptCount: 1)
         XCTAssertEqual(entry.startedAt, 1_000)
         XCTAssertEqual(entry.nextAttemptAt, now.addingTimeInterval(30))
-        coordinator.disconnectAndClear()
+        try coordinator.disconnectAndClear()
     }
 
     func testInvalidSessionRequestsReconnectionAndKeepsQueuedScrobble() async throws {
@@ -386,7 +484,7 @@ final class LastFMCoordinatorTests: XCTestCase {
         let coordinator = LastFMScrobbleCoordinator(
             db: db,
             apiClient: api,
-            sessionStore: sessionStore,
+            session: sessionStore.session,
             dateProvider: { now },
             uptimeProvider: { uptime }
         )
@@ -412,7 +510,15 @@ final class LastFMCoordinatorTests: XCTestCase {
             try LastFMOutboxEntry.fetchCount(db)
         }
         XCTAssertEqual(count, 1)
-        coordinator.disconnectAndClear()
+        try coordinator.disconnectAndClear()
+    }
+
+    private func waitForEmptyOutbox() async throws {
+        for _ in 0..<100 {
+            if try db.read({ try LastFMOutboxEntry.fetchCount($0) }) == 0 { return }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTFail("Timed out waiting for Last.fm cleanup")
     }
 
     private func waitForOutboxEntry(attemptCount: Int) async throws -> LastFMOutboxEntry {
@@ -429,19 +535,25 @@ final class LastFMCoordinatorTests: XCTestCase {
     }
 }
 
-private final class LastFMStubTransport: LastFMHTTPTransport {
-    let handler: (URLRequest) throws -> (Data, URLResponse)
+private actor LastFMStubTransport: LastFMHTTPTransport {
+    private(set) var capturedRequest: URLRequest?
+    let handler: @Sendable (URLRequest) throws -> (Data, URLResponse)
 
-    init(handler: @escaping (URLRequest) throws -> (Data, URLResponse)) {
+    init(handler: @escaping @Sendable (URLRequest) throws -> (Data, URLResponse)) {
         self.handler = handler
     }
 
     func data(for request: URLRequest) async throws -> (Data, URLResponse) {
-        try handler(request)
+        capturedRequest = request
+        return try handler(request)
     }
 }
 
+@MainActor
 private final class LastFMStubAPI: LastFMAPIProviding {
+    var submittedSessionKeys: [String] = []
+    var onFirstSubmission: (() -> Void)?
+    var nowPlayingCount = 0
     var scrobbleError: LastFMAPIError?
     var sessionError: LastFMAPIError?
     private(set) var submittedBatches: [[LastFMScrobble]] = []
@@ -453,13 +565,18 @@ private final class LastFMStubAPI: LastFMAPIProviding {
         return LastFMSession(username: "listener", key: "session")
     }
 
-    func updateNowPlaying(sessionKey: String, track: LastFMTrackMetadata) async throws {}
+    func updateNowPlaying(sessionKey: String, track: LastFMTrackMetadata) async throws { nowPlayingCount += 1 }
 
     func submitScrobbles(
         sessionKey: String,
         scrobbles: [LastFMScrobble]
     ) async throws -> LastFMSubmissionResult {
         submittedBatches.append(scrobbles)
+        submittedSessionKeys.append(sessionKey)
+        if submittedBatches.count == 1 {
+            onFirstSubmission?()
+            onFirstSubmission = nil
+        }
         if let scrobbleError { throw scrobbleError }
         return LastFMSubmissionResult(accepted: scrobbles.count, ignored: 0)
     }
@@ -475,4 +592,67 @@ private final class LastFMMemorySessionStore: LastFMSessionStoring {
     func loadSession() throws -> LastFMSession? { session }
     func saveSession(_ session: LastFMSession) throws { self.session = session }
     func deleteSession() throws { session = nil }
+}
+
+extension LastFMIntegrationTests {
+    func testRetryOnlySubmitsOwnedListensAndLeavesLegacyRowsUnassigned() async throws {
+        let api = LastFMStubAPI()
+        let stored = LastFMMemorySessionStore(session: LastFMSession(username: "listener", key: "newSession"))
+        let metadata = LastFMTrackMetadata(artist: "artist", track: "title")
+        let owned = LastFMOutboxEntry(scrobble: .init(metadata: metadata, startedAt: 1), username: "listener", now: Date())
+        let unknown = LastFMOutboxEntry(scrobble: .init(metadata: metadata, startedAt: 2), username: "listener", now: Date())
+        try db.write {
+            try owned.insert($0)
+            try unknown.insert($0)
+            try $0.execute(sql: "UPDATE lastfm_scrobble_outbox SET username=NULL WHERE id=?", arguments: [unknown.id])
+        }
+        let integration = LastFMIntegration(db: db, configuration: .init(apiKey: "key", sharedSecret: "secret"),
+                                            apiClient: api, sessionStore: stored)
+        try await waitUntil { (try? self.db.read { try LastFMOutboxEntry.fetchCount($0) }) == 1 }
+        XCTAssertEqual(api.submittedBatches, [[owned.scrobble]])
+        XCTAssertEqual(api.submittedSessionKeys, ["newSession"])
+        integration.disconnect()
+        XCTAssertEqual(try db.read { try LastFMOutboxEntry.fetchCount($0) }, 0)
+    }
+
+    func testReconnectingWithDifferentAccountDoesNotSendPreviousListens() async throws {
+        let api = LastFMStubAPI()
+        let storage = LastFMMemorySessionStore(session: LastFMSession(username: "oldListener", key: "old"))
+        let entry = LastFMOutboxEntry(scrobble: LastFMScrobble(metadata: LastFMTrackMetadata(artist: "artist", track: "old listen"), startedAt: 1000), username: "oldListener", now: Date())
+        try db.write { try entry.insert($0) }
+        api.scrobbleError = .api(code: 9, message: "Invalid session key")
+        let integration = LastFMIntegration(db: db, configuration: LastFMConfiguration(apiKey: "application-key", sharedSecret: "secret"), apiClient: api, sessionStore: storage, openURL: { _ in })
+        try await waitUntil { integration.status == .needsReconnection }
+        XCTAssertNil(storage.session)
+        api.scrobbleError = nil
+        integration.beginAuthorization()
+        try await waitUntil { integration.status == .awaitingAuthorization }
+        integration.completeAuthorization()
+        try await waitUntil { integration.status == .connected(username: "listener") }
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(api.submittedSessionKeys, ["old"])
+        XCTAssertEqual(api.submittedBatches.count, 1)
+    }
+}
+
+private final class FailingDeletionSessionStore: LastFMSessionStoring {
+    func loadSession() throws -> LastFMSession? { LastFMSession(username: "listener", key: "old") }
+    func saveSession(_ session: LastFMSession) throws {}
+    func deleteSession() throws { throw LastFMAPIError.keychain(-1) }
+}
+extension LastFMIntegrationTests {
+    func testKeychainFailureKeepsScrobblingDisabledAcrossLaunches() async throws {
+        let api = LastFMStubAPI()
+        let integration = LastFMIntegration(db: db, configuration: LastFMConfiguration(apiKey: "application-key", sharedSecret: "secret"), apiClient: api, sessionStore: FailingDeletionSessionStore(), openURL: { _ in })
+        integration.disconnect()
+        let t = Track(fileURL: "file:///test.flac", title: "Title", artist: "Artist", duration: 100, dateAdded: Date())
+        integration.coordinator.trackDidStart(t, position: 0)
+        try await Task.sleep(for: .milliseconds(100))
+        guard case .error = integration.status else { return XCTFail("Expected a cleanup warning") }
+        let restarted = LastFMIntegration(db: db, configuration: LastFMConfiguration(apiKey: "key", sharedSecret: "secret"),
+                                          apiClient: api, sessionStore: FailingDeletionSessionStore())
+        restarted.coordinator.trackDidStart(t, position: 0)
+        await Task.yield()
+        XCTAssertEqual(api.nowPlayingCount, 0)
+    }
 }

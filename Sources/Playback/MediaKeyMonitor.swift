@@ -23,6 +23,7 @@ enum MediaKeyCommand {
     }
 }
 
+@MainActor
 final class MediaKeyMonitor {
     private enum SystemDefinedEvent {
         static let mediaKeySubtype: Int16 = 8
@@ -43,20 +44,20 @@ final class MediaKeyMonitor {
         start()
     }
 
-    deinit {
+    isolated deinit {
         stop()
     }
 
     private func start() {
         localMonitor = NSEvent.addLocalMonitorForEvents(matching: .systemDefined) { [weak self] event in
             guard let command = Self.command(from: event) else { return event }
-            self?.send(command)
+            self?.handler(command)
             return nil
         }
 
         globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: .systemDefined) { [weak self] event in
             guard let command = Self.command(from: event) else { return }
-            self?.send(command)
+            self?.handler(command)
         }
     }
 
@@ -69,19 +70,6 @@ final class MediaKeyMonitor {
         }
         localMonitor = nil
         globalMonitor = nil
-    }
-
-    private func send(_ command: MediaKeyCommand) {
-        if Thread.isMainThread {
-            MainActor.assumeIsolated {
-                handler(command)
-            }
-            return
-        }
-
-        Task { @MainActor in
-            handler(command)
-        }
     }
 
     private static func command(from event: NSEvent) -> MediaKeyCommand? {

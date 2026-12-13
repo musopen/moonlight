@@ -81,10 +81,10 @@ struct SettingsView: View {
             selectRequestedTab()
             presentRequestedThemeSuggestion()
         }
-        .onChange(of: appState.requestedSettingsTab) { _ in
+        .onChange(of: appState.requestedSettingsTab) {
             selectRequestedTab()
         }
-        .onChange(of: appState.requestedThemeSuggestion) { _ in
+        .onChange(of: appState.requestedThemeSuggestion) {
             presentRequestedThemeSuggestion()
         }
     }

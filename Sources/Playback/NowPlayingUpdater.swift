@@ -22,44 +22,45 @@ final class NowPlayingUpdater {
     private func registerCommands(controller: PlaybackController) {
         commandCenter.playCommand.removeTarget(nil)
         commandCenter.playCommand.isEnabled = true
-        commandCenter.playCommand.addTarget { [weak controller] _ in
+        commandCenter.playCommand.addTarget { @Sendable [weak controller] _ in
             Task { @MainActor in controller?.performMediaCommand(.play) }
             return .success
         }
 
         commandCenter.pauseCommand.removeTarget(nil)
         commandCenter.pauseCommand.isEnabled = true
-        commandCenter.pauseCommand.addTarget { [weak controller] _ in
+        commandCenter.pauseCommand.addTarget { @Sendable [weak controller] _ in
             Task { @MainActor in controller?.performMediaCommand(.pause) }
             return .success
         }
 
         commandCenter.togglePlayPauseCommand.removeTarget(nil)
         commandCenter.togglePlayPauseCommand.isEnabled = true
-        commandCenter.togglePlayPauseCommand.addTarget { [weak controller] _ in
+        commandCenter.togglePlayPauseCommand.addTarget { @Sendable [weak controller] _ in
             Task { @MainActor in controller?.performMediaCommand(.playPause) }
             return .success
         }
 
         commandCenter.nextTrackCommand.removeTarget(nil)
         commandCenter.nextTrackCommand.isEnabled = true
-        commandCenter.nextTrackCommand.addTarget { [weak controller] _ in
+        commandCenter.nextTrackCommand.addTarget { @Sendable [weak controller] _ in
             Task { @MainActor in controller?.performMediaCommand(.next) }
             return .success
         }
 
         commandCenter.previousTrackCommand.removeTarget(nil)
         commandCenter.previousTrackCommand.isEnabled = true
-        commandCenter.previousTrackCommand.addTarget { [weak controller] _ in
+        commandCenter.previousTrackCommand.addTarget { @Sendable [weak controller] _ in
             Task { @MainActor in controller?.performMediaCommand(.previous) }
             return .success
         }
 
         commandCenter.changePlaybackPositionCommand.removeTarget(nil)
         commandCenter.changePlaybackPositionCommand.isEnabled = true
-        commandCenter.changePlaybackPositionCommand.addTarget { [weak controller] event in
+        commandCenter.changePlaybackPositionCommand.addTarget { @Sendable [weak controller] event in
             guard let e = event as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
-            Task { @MainActor in controller?.seek(to: e.positionTime) }
+            let position = e.positionTime
+            Task { @MainActor in controller?.seek(to: position) }
             return .success
         }
     }

@@ -248,12 +248,12 @@ final class BEXTFromIXMLTests: BinTestCase {
 // MARK: - Externally-authored APPLICATION blocks
 
 /// Tests that verify our reader can parse BEXT and iXML APPLICATION blocks
-/// written by third-party tools (metaflac), not our own FlacFileC bridge.
+/// assembled independently of the FlacFileC bridge.
 @Suite(.serialized, .tags(.file))
 final class ExternalFLACApplicationBlockTests: BinTestCase {
-    /// metaflac-generated iXML APPLICATION block (direct "iXML" app ID) is read correctly.
+    /// Externally generated iXML APPLICATION block (direct "iXML" app ID) is read correctly.
     @Test func readExternalIXMLApplicationBlock() async throws {
-        let url = TestBundleResources.shared.flac_bext_ixml_external
+        let url = try #require(Bundle.module.url(forResource: "external", withExtension: "flac"))
 
         let flac = FlacFileC(path: url.path)
         #expect(flac.load())
@@ -262,9 +262,9 @@ final class ExternalFLACApplicationBlockTests: BinTestCase {
         #expect(ixml.contains("TestScene"))
     }
 
-    /// metaflac-generated BEXT APPLICATION block (direct "bext" app ID) is read correctly.
+    /// Externally generated BEXT APPLICATION block (direct "bext" app ID) is read correctly.
     @Test func readExternalBEXTApplicationBlock() async throws {
-        let url = TestBundleResources.shared.flac_bext_ixml_external
+        let url = try #require(Bundle.module.url(forResource: "external", withExtension: "flac"))
 
         let flac = FlacFileC(path: url.path)
         #expect(flac.load())
@@ -276,7 +276,7 @@ final class ExternalFLACApplicationBlockTests: BinTestCase {
 
     /// MetaAudioFileDescription reads both externally-authored APPLICATION blocks end-to-end.
     @Test func metaAudioFileDescriptionReadsExternalBlocks() async throws {
-        let url = TestBundleResources.shared.flac_bext_ixml_external
+        let url = try #require(Bundle.module.url(forResource: "external", withExtension: "flac"))
 
         let maf = try await MetaAudioFileDescription(parsing: url)
         let ixml = try #require(maf.iXMLMetadata)
@@ -290,7 +290,7 @@ final class ExternalFLACApplicationBlockTests: BinTestCase {
 
     /// Vorbis comment tags written by ffmpeg are read alongside APPLICATION blocks.
     @Test func ffmpegVorbisTagsReadAlongsideApplicationBlocks() async throws {
-        let url = TestBundleResources.shared.flac_bext_ixml_external
+        let url = try #require(Bundle.module.url(forResource: "external", withExtension: "flac"))
 
         let maf = try await MetaAudioFileDescription(parsing: url)
         #expect(maf.tagProperties.tags[.title] == "BEXT iXML External Test")

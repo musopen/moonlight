@@ -15,20 +15,20 @@ struct UnresolvedRadioFavorite: Identifiable, Sendable {
 }
 
 /// Only user state is writable. The reviewed catalog stays in the bundle.
-final class RadioUserState: @unchecked Sendable {
+final class RadioUserState: Sendable {
     private let queue: DatabaseQueue
     private let directory: URL
     private let legacyURL: URL
     private let legacyBackupURL: URL
     private let catalog: ReviewedRadioCatalog
-    private let beforeLegacyCleanup: (() throws -> Void)?
-    private let beforeMigrationCommit: (() throws -> Void)?
+    private let beforeLegacyCleanup: (@Sendable () throws -> Void)?
+    private let beforeMigrationCommit: (@Sendable () throws -> Void)?
 
     init(
         catalog: ReviewedRadioCatalog,
         directory: URL? = nil,
-        beforeLegacyCleanup: (() throws -> Void)? = nil,
-        beforeMigrationCommit: (() throws -> Void)? = nil
+        beforeLegacyCleanup: (@Sendable () throws -> Void)? = nil,
+        beforeMigrationCommit: (@Sendable () throws -> Void)? = nil
     ) throws {
         guard let directory = directory ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?.appendingPathComponent("Moonlight", isDirectory: true) else {
             throw CocoaError(.fileNoSuchFile)

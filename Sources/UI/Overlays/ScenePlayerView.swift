@@ -31,6 +31,7 @@ struct ScenePlayerView: NSViewRepresentable {
         coordinator.stop()
     }
 
+    @MainActor
     final class Coordinator {
         private weak var view: ScenePlayerContainerView?
         private var player: AVQueuePlayer?

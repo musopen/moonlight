@@ -185,7 +185,8 @@ private struct NowPlayingCardView: View {
 
     private var displaySubtitle: String {
         if let radioStation {
-            return radioStation.country ?? radioStation.countryCode ?? "Live Radio"
+            let location = radioStation.country ?? radioStation.countryCode ?? "Live Radio"
+            return radioStation.usesHTTP ? "\(location) · Unencrypted" : location
         }
         return track?.displayArtist ?? "-"
     }

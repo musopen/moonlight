@@ -6,6 +6,7 @@
 
 import AppKit
 import Foundation
+import GRDB
 
 enum LastFMConnectionStatus: Equatable {
     case unavailable
@@ -24,6 +25,8 @@ final class LastFMIntegration: ObservableObject {
 
     let coordinator: LastFMScrobbleCoordinator
 
+    private let db: DatabaseManager
+    private var authorizationTask: Task<Void, Never>?
     private let configuration: LastFMConfiguration
     private let apiClient: LastFMAPIProviding
     private let sessionStore: LastFMSessionStoring
@@ -37,6 +40,7 @@ final class LastFMIntegration: ObservableObject {
         sessionStore: LastFMSessionStoring = LastFMKeychainStore(),
         openURL: @escaping (URL) -> Void = { NSWorkspace.shared.open($0) }
     ) {
+        self.db = db
         self.configuration = configuration
         let resolvedClient = apiClient ?? LastFMAPIClient(configuration: configuration)
         self.apiClient = resolvedClient
@@ -44,23 +48,29 @@ final class LastFMIntegration: ObservableObject {
         self.openURL = openURL
         self.coordinator = LastFMScrobbleCoordinator(
             db: db,
-            apiClient: resolvedClient,
-            sessionStore: sessionStore
+            apiClient: resolvedClient
         )
 
-        if !configuration.isConfigured {
-            status = .unavailable
-        } else if let session = try? sessionStore.loadSession() {
-            status = .connected(username: session.username)
-        } else {
-            status = .disconnected
-        }
+        status = configuration.isConfigured ? .disconnected : .unavailable
 
         coordinator.onSessionInvalidated = { [weak self] in
             self?.invalidateSession()
         }
-        if case .connected = status {
-            coordinator.sessionDidBecomeAvailable()
+        guard configuration.isConfigured else { return }
+        do {
+            let blocked = try db.read {
+                try String.fetchOne($0, sql: "SELECT value FROM settings WHERE key = 'lastfm_blocked'")
+            }
+            if blocked == "disconnect" {
+                disconnect()
+            } else if blocked != nil {
+                status = .needsReconnection
+            } else if let session = try sessionStore.loadSession() {
+                status = .connected(username: session.username)
+                coordinator.sessionDidBecomeAvailable(session)
+            }
+        } catch {
+            status = .error(error.localizedDescription)
         }
     }
 
@@ -72,10 +82,12 @@ final class LastFMIntegration: ObservableObject {
         status = .requestingAuthorization
         pendingToken = nil
 
-        Task { [weak self] in
+        authorizationTask?.cancel()
+        authorizationTask = Task { [weak self] in
             guard let self else { return }
             do {
                 let token = try await apiClient.fetchRequestToken()
+                guard !Task.isCancelled else { return }
                 guard let url = authorizationURL(token: token) else {
                     throw LastFMAPIError.invalidResponse
                 }
@@ -83,6 +95,7 @@ final class LastFMIntegration: ObservableObject {
                 status = .awaitingAuthorization
                 openURL(url)
             } catch {
+                guard !Task.isCancelled else { return }
                 status = .error(error.localizedDescription)
             }
         }
@@ -95,15 +108,19 @@ final class LastFMIntegration: ObservableObject {
         }
         status = .connecting
 
-        Task { [weak self] in
+        authorizationTask?.cancel()
+        authorizationTask = Task { [weak self] in
             guard let self else { return }
             do {
                 let session = try await apiClient.fetchSession(token: pendingToken)
+                guard !Task.isCancelled else { return }
                 try sessionStore.saveSession(session)
+                try db.write { try $0.execute(sql: "DELETE FROM settings WHERE key = 'lastfm_blocked'") }
                 self.pendingToken = nil
                 status = .connected(username: session.username)
-                coordinator.sessionDidBecomeAvailable()
+                coordinator.sessionDidBecomeAvailable(session)
             } catch let error as LastFMAPIError {
+                guard !Task.isCancelled else { return }
                 if case .api(code: 14, message: _) = error {
                     status = .awaitingAuthorization
                 } else if case .api(code: 15, message: _) = error {
@@ -113,23 +130,40 @@ final class LastFMIntegration: ObservableObject {
                     status = .error(error.localizedDescription)
                 }
             } catch {
+                guard !Task.isCancelled else { return }
                 status = .error(error.localizedDescription)
             }
         }
     }
 
     func disconnect() {
-        try? sessionStore.deleteSession()
-        pendingToken = nil
-        coordinator.disconnectAndClear()
-        status = configuration.isConfigured ? .disconnected : .unavailable
+        blockSession(disconnecting: true)
     }
 
     private func invalidateSession() {
-        try? sessionStore.deleteSession()
+        blockSession(disconnecting: false)
+    }
+
+    private func blockSession(disconnecting: Bool) {
+        authorizationTask?.cancel()
         pendingToken = nil
         coordinator.sessionDidBecomeInvalid()
-        status = .needsReconnection
+        var cleanupFailed = false
+        do {
+            try db.write {
+                try $0.execute(sql: "INSERT OR REPLACE INTO settings (key, value) VALUES ('lastfm_blocked', ?)",
+                               arguments: [disconnecting ? "disconnect" : "invalid"])
+            }
+        } catch { cleanupFailed = true }
+        do { try sessionStore.deleteSession() } catch { cleanupFailed = true }
+        if disconnecting {
+            do { try coordinator.disconnectAndClear() } catch { cleanupFailed = true }
+        }
+        if cleanupFailed {
+            status = .error("Scrobbling stopped. Moonlight could not finish clearing Last.fm data. Restart to retry or reconnect.")
+        } else {
+            status = disconnecting ? .disconnected : .needsReconnection
+        }
     }
 
     private func authorizationURL(token: String) -> URL? {

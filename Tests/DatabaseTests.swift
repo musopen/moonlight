@@ -543,7 +543,7 @@ final class DatabaseTests: XCTestCase {
         XCTAssertEqual(results.smart.map(\.dbId), [localTrackID])
 
         let playlistID = try insertPlaylist(name: "Synced Manual Playlist")
-        try db.write { database in
+        _ = try db.write { database in
             try PlaylistMutation.append([stubTrackID], to: playlistID, in: database)
         }
         let entries = try db.read { try PlaylistEntry.fetchVisible(in: playlistID, from: $0) }
@@ -808,7 +808,7 @@ final class DatabaseTests: XCTestCase {
 
         let databaseHeld = expectation(description: "Database queue occupied")
         let releaseDatabase = DispatchSemaphore(value: 0)
-        db.dbQueue.asyncRead { result in
+        db.dbQueue.asyncRead { @Sendable result in
             if case .failure(let error) = result { XCTFail("\(error)") }
             databaseHeld.fulfill()
             XCTAssertEqual(releaseDatabase.wait(timeout: .now() + 3), .success,
