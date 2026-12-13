@@ -17,6 +17,24 @@ enum MiniPlayerWindowMetrics {
     static let emptyLibraryMinSize = NSSize(width: 600, height: 500)
     static let libraryMinSize = NSSize(width: 900, height: 560)
     static let libraryFallbackSize = NSSize(width: 1100, height: 760)
+
+    private static let frameKey = "libraryWindowFrame"
+
+    static func libraryFrame(in defaults: UserDefaults = .standard) -> NSRect? {
+        guard let value = defaults.string(forKey: frameKey) else { return nil }
+        let frame = NSRectFromString(value)
+        guard frame.width >= emptyLibraryMinSize.width, frame.height >= emptyLibraryMinSize.height,
+              frame.minX.isFinite, frame.minY.isFinite, frame.maxX.isFinite, frame.maxY.isFinite else { return nil }
+        return frame
+    }
+
+    @MainActor
+    static func saveLibraryFrame(of window: NSWindow, in defaults: UserDefaults = .standard) {
+        guard !window.styleMask.contains(.fullScreen), !window.isMiniaturized,
+              window.frame.width >= emptyLibraryMinSize.width,
+              window.frame.height >= emptyLibraryMinSize.height else { return }
+        defaults.set(NSStringFromRect(window.frame), forKey: frameKey)
+    }
 }
 
 struct MiniPlayerView: View {
@@ -1506,12 +1524,11 @@ struct WindowModeWindowConfigurator: NSViewRepresentable {
 
         switch mode {
         case .miniPlayer:
-            if previousMode != .miniPlayer {
-                context.coordinator.lastLibraryFrame = window.frame
-                window.saveFrame(usingName: Self.libraryFrameAutosaveName)
+            context.coordinator.stopTrackingLibraryWindow()
+            context.coordinator.lastLibraryFrame = window.frame
+            if previousMode == .library {
+                MiniPlayerWindowMetrics.saveLibraryFrame(of: window)
             }
-            // Keep the mini player's frame out of the saved library window geometry.
-            window.setFrameAutosaveName("")
             window.minSize = MiniPlayerWindowMetrics.minSize
             window.maxSize = MiniPlayerWindowMetrics.maxSize
             context.coordinator.constrainSquareResizing(for: window)
@@ -1535,6 +1552,8 @@ struct WindowModeWindowConfigurator: NSViewRepresentable {
                 } else {
                     resize(window: window, contentSize: MiniPlayerWindowMetrics.libraryFallbackSize)
                 }
+            } else if let frame = MiniPlayerWindowMetrics.libraryFrame() {
+                window.setFrame(frame, display: false)
             } else if !window.setFrameUsingName(Self.libraryFrameAutosaveName, force: true) {
                 resize(window: window, contentSize: MiniPlayerWindowMetrics.libraryFallbackSize)
             }
@@ -1543,7 +1562,7 @@ struct WindowModeWindowConfigurator: NSViewRepresentable {
                 display: true,
                 animate: false
             )
-            window.setFrameAutosaveName(Self.libraryFrameAutosaveName)
+            context.coordinator.trackLibraryWindow(window)
         }
     }
 
@@ -1628,6 +1647,31 @@ struct WindowModeWindowConfigurator: NSViewRepresentable {
         var lastMode: WindowMode?
         weak var previousDelegate: NSWindowDelegate?
         var lastLibraryFrame: NSRect?
+        private var frameObservers = Set<AnyCancellable>()
+
+        @MainActor
+        func trackLibraryWindow(_ window: NSWindow, defaults: UserDefaults = .standard) {
+            // SwiftUI owns the window's autosave name. Keep independent geometry
+            // across launches even when macOS discards the app's restoration state.
+            frameObservers.removeAll()
+            let center = NotificationCenter.default
+            let changes = [
+                center.publisher(for: NSWindow.didEndLiveResizeNotification, object: window),
+                center.publisher(for: NSWindow.didMoveNotification, object: window),
+                center.publisher(for: NSWindow.willCloseNotification, object: window),
+                center.publisher(for: NSApplication.willTerminateNotification)
+            ]
+            Publishers.MergeMany(changes)
+                .sink { [weak window] _ in
+                    guard let window else { return }
+                    MiniPlayerWindowMetrics.saveLibraryFrame(of: window, in: defaults)
+                }
+                .store(in: &frameObservers)
+        }
+
+        func stopTrackingLibraryWindow() {
+            frameObservers.removeAll()
+        }
 
         func constrainSquareResizing(for window: NSWindow) {
             guard window.delegate !== self else { return }

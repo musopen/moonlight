@@ -26,6 +26,22 @@ private final class ArtworkImageCache {
     }
 }
 
+struct ArtworkImage: View {
+    let image: NSImage
+    let cornerRadius: CGFloat
+
+    var body: some View {
+        // The container owns the bounds even when filling a square with a wide cover.
+        Color.clear
+            .overlay {
+                Image(nsImage: image)
+                    .resizable()
+                    .scaledToFill()
+            }
+            .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
+    }
+}
+
 struct ArtworkView: View {
     let albumId: Int64?
     var artworkId: Int64?
@@ -42,10 +58,7 @@ struct ArtworkView: View {
     var body: some View {
         Group {
             if let image {
-                Image(nsImage: image)
-                    .resizable()
-                    .scaledToFill()
-                    .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
+                ArtworkImage(image: image, cornerRadius: cornerRadius)
             } else {
                 RoundedRectangle(cornerRadius: cornerRadius)
                     .fill(Color.secondary.opacity(0.15))

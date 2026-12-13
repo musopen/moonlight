@@ -257,6 +257,46 @@ final class PlaybackTests: XCTestCase {
         )
     }
 
+    func testPauseWhileOpeningFileCancelsAutomaticStart() throws {
+        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("Fixtures/PortableIdentity/rewrite-fixture.flac")
+        let engine = AVFoundationPlayer()
+        engine.setVolume(0)
+        try engine.play(url: url)
+        engine.pause()
+        let player = engine.airPlayRoutePickerPlayer
+        let item = try XCTUnwrap(player.currentItem)
+        let ready = expectation(description: "Opened audio fixture")
+        let subscription = item.publisher(for: \.status)
+            .first { $0 != .unknown }
+            .sink { _ in ready.fulfill() }
+        defer { subscription.cancel() }
+        wait(for: [ready], timeout: 5)
+        drainMainRunLoop()
+        XCTAssertEqual(item.status, .readyToPlay)
+        XCTAssertEqual(engine.state, .paused)
+        XCTAssertEqual(player.rate, 0)
+    }
+
+    func testLargeQueueRefreshPreservesOrderDuplicatesAndUpdatedTracks() throws {
+        let db = makeTemporaryDatabase()
+        let controller = PlaybackController(db: db, engine: TestPlaybackEngine(), enableMediaKeyMonitor: false,
+                                            fileExists: { _ in true })
+        var tracks = try db.write { db in
+            try (0..<905).map { index in
+                var track = Track(fileURL: "file:///test/\(index).flac", dateAdded: Date())
+                try track.insert(db)
+                return track
+            }
+        }
+        tracks.reverse()
+        tracks.append(tracks[0])
+        try db.write { try $0.execute(sql: "UPDATE tracks SET title = 'Updated'") }
+        controller.play(track: tracks[0], in: tracks)
+        XCTAssertEqual(controller.queue.map(\.dbId), tracks.map(\.dbId))
+        XCTAssertTrue(controller.queue.allSatisfy { $0.title == "Updated" })
+    }
+
     func testResumeKeepsControllerStoppedUntilEngineReportsPlaying() throws {
         let db = makeTemporaryDatabase()
         let engine = TestPlaybackEngine()

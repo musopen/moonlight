@@ -344,6 +344,15 @@ enum Migrator {
             try db.execute(sql: "DELETE FROM sync_outbox WHERE record_type != 'Playlist'")
         }
 
+        migrator.registerMigration("v18_library_lookup_indexes") { db in
+            // The launch scan relinks every track while holding the library's
+            // writer queue. Avoid scanning the entire catalog for each album.
+            guard try db.tableExists("albums"), try db.tableExists("artists") else { return }
+            try db.create(index: "albums_title", on: "albums", columns: ["title"], ifNotExists: true)
+            try db.create(index: "tracks_album_id", on: "tracks", columns: ["album_id"], ifNotExists: true)
+            try db.create(index: "tracks_artist_id", on: "tracks", columns: ["artist_id"], ifNotExists: true)
+        }
+
         try migrator.migrate(writer)
     }
 

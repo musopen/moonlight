@@ -184,14 +184,16 @@ final class AppState: ObservableObject {
                 await portableIdentityTagger.drainPending()
             }
             Task { await cloudSync.start() }
-            Task { [weak self] in
-                guard let self else { return }
+            Task { [weak self, db] in
                 do {
-                    if let _ = try MetadataSnapshotStore.createIfDue(from: db) {
-                        await MainActor.run { self.cloudSync.status.lastProtected = Date() }
+                    let snapshot = try await MetadataArchiveWorker.run {
+                        try MetadataSnapshotStore.createIfDue(from: db)
+                    }
+                    if snapshot != nil {
+                        self?.cloudSync.status.lastProtected = Date()
                     }
                 } catch {
-                    await MainActor.run { self.cloudSync.status.protectionProblem = error.localizedDescription }
+                    self?.cloudSync.status.protectionProblem = error.localizedDescription
                 }
             }
             startScheduledScanning()
@@ -440,14 +442,15 @@ final class AppState: ObservableObject {
     @discardableResult
     private func performScan(_ request: PendingScanRequest) async -> ScanSummary? {
         isScanning = true
+        let showProgress = shouldSurfaceScanProgress(for: request)
         let summary = await libraryScanner.scan(
             folderURL: request.url,
             folderId: request.folderId,
             mode: request.mode,
             trigger: request.trigger
         ) { [weak self] summary in
+            guard showProgress else { return }
             Task { @MainActor [weak self] in
-                guard self?.shouldSurfaceScanProgress(for: request) == true else { return }
                 self?.scanProgress = .scanning(summary)
             }
         }

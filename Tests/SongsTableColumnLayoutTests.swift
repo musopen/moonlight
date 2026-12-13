@@ -1,5 +1,50 @@
+import AppKit
+import SwiftUI
 import XCTest
 @testable import Moonlight
+
+@MainActor
+final class LibraryLayoutTests: XCTestCase {
+    func testLibraryFrameSurvivesResizeAndMiniPlayerClose() {
+        let suite = "LibraryLayoutTests-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let window = NSWindow(contentRect: NSRect(x: 30, y: 50, width: 950, height: 600),
+                              styleMask: [.resizable], backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false
+        let coordinator = WindowModeWindowConfigurator.Coordinator()
+        XCTAssertNil(MiniPlayerWindowMetrics.libraryFrame(in: defaults))
+        coordinator.trackLibraryWindow(window, defaults: defaults)
+        window.setContentSize(NSSize(width: 1020, height: 650))
+        NotificationCenter.default.post(name: NSWindow.didEndLiveResizeNotification, object: window)
+        let libraryFrame = window.frame
+        XCTAssertEqual(MiniPlayerWindowMetrics.libraryFrame(in: defaults), libraryFrame)
+        coordinator.stopTrackingLibraryWindow()
+        window.setContentSize(MiniPlayerWindowMetrics.initialSize)
+        window.close()
+        XCTAssertEqual(MiniPlayerWindowMetrics.libraryFrame(in: defaults), libraryFrame)
+    }
+
+    func testCoverFillsSquareWithoutDrawingIntoGridSpacing() throws {
+        for size in [NSSize(width: 160, height: 80), NSSize(width: 80, height: 160), NSSize(width: 80, height: 80)] {
+            let image = NSImage(size: size, flipped: false) { rect in
+                NSColor.red.setFill()
+                rect.fill()
+                return true
+            }
+            let cover = ArtworkImage(image: image, cornerRadius: 5)
+                .aspectRatio(1, contentMode: .fit)
+                .frame(width: 80, height: 80)
+                .padding(10)
+            let bitmap = NSBitmapImageRep(cgImage: try XCTUnwrap(ImageRenderer(content: cover).cgImage))
+            for point in [(5, 50), (95, 50), (50, 5), (50, 95)] {
+                XCTAssertEqual(bitmap.colorAt(x: point.0, y: point.1)?.alphaComponent, 0)
+            }
+            XCTAssertEqual(bitmap.colorAt(x: 11, y: 50)?.alphaComponent, 1)
+            XCTAssertEqual(bitmap.colorAt(x: 50, y: 11)?.alphaComponent, 1)
+        }
+    }
+}
 
 final class SongsTableColumnLayoutTests: XCTestCase {
     private var userDefaults: UserDefaults!

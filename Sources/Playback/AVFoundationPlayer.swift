@@ -16,12 +16,12 @@ final class AVFoundationPlayer: NSObject, PlaybackEngine, AirPlayRouteProviding,
     private var currentItem: AVPlayerItem?
     private var queuedNextItem: AVPlayerItem?
     private var currentURL: URL?
-    private var waveformURL: URL?
     private var waveformLevels: [Float] = []
     private var waveformTask: Task<Void, Never>?
     private var currentVolume: Float = 1.0
-    private var streamStartupTime: TimeInterval?
-    private let startupLogger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "Moonlight", category: "RadioStartup")
+    private var startupObserver: AnyCancellable?
+    private var startupTime: TimeInterval?
+    private let startupLogger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "Moonlight", category: "PlaybackStartup")
 
     private let stateSubject = CurrentValueSubject<PlaybackState, Never>(.stopped)
     private let timeSubject = CurrentValueSubject<TimeInterval, Never>(0)
@@ -89,9 +89,11 @@ final class AVFoundationPlayer: NSObject, PlaybackEngine, AirPlayRouteProviding,
                 switch status {
                 case .playing:
                     guard self.state == .loading || self.state == .playing else { return }
-                    self.logStreamStartup("playing")
-                    self.streamStartupTime = nil
+                    self.logStartup("playing")
+                    self.startupTime = nil
+                    self.startupObserver = nil
                     if self.state != .playing { self.stateSubject.send(.playing) }
+                    self.beginWaveformAnalysisIfNeeded()
                 case .waitingToPlayAtSpecifiedRate:
                     if self.state == .playing { self.stateSubject.send(.loading) }
                 default:
@@ -118,7 +120,7 @@ final class AVFoundationPlayer: NSObject, PlaybackEngine, AirPlayRouteProviding,
     }
 
     func play(url: URL, nextURL: URL? = nil) throws {
-        streamStartupTime = url.isFileURL ? nil : ProcessInfo.processInfo.systemUptime
+        startupTime = ProcessInfo.processInfo.systemUptime
         let item = makeItem(url: url)
         player.removeAllItems()
         clearItemStatusObservers()
@@ -126,11 +128,27 @@ final class AVFoundationPlayer: NSObject, PlaybackEngine, AirPlayRouteProviding,
         queuedNextItem = nil
         queuedNextFailure = nil
         currentURL = url
-        beginWaveformAnalysis(for: url)
+        resetWaveform()
         player.insert(item, after: nil)
         observeStatus(of: item)
-        stateSubject.send(.loading)
+        startPlayback(of: item)
         prepareNext(url: nextURL)
+    }
+
+    private func startPlayback(of item: AVPlayerItem) {
+        stateSubject.send(.loading)
+        // Bypass the initial stall prediction once audio is available. Keep
+        // automatic buffering for any later interruptions to the stream.
+        startupObserver = item.publisher(for: \.status)
+            .combineLatest(item.publisher(for: \.isPlaybackBufferEmpty))
+            .first { status, empty in status == .readyToPlay && !empty }
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self, weak item] _ in
+                guard let self, let item, self.player.currentItem === item,
+                      self.state == .loading, !item.isPlaybackBufferEmpty,
+                      self.player.timeControlStatus == .waitingToPlayAtSpecifiedRate else { return }
+                self.player.playImmediately(atRate: 1)
+            }
         player.play()
     }
 
@@ -151,16 +169,17 @@ final class AVFoundationPlayer: NSObject, PlaybackEngine, AirPlayRouteProviding,
     }
 
     func pause() {
-        streamStartupTime = nil
+        startupObserver = nil
+        startupTime = nil
         player.pause()
         stateSubject.send(.paused)
         audioLevelsSubject.send(Array(repeating: 0, count: 32))
     }
 
     func resume() {
-        streamStartupTime = currentURL?.isFileURL == false ? ProcessInfo.processInfo.systemUptime : nil
-        stateSubject.send(.loading)
-        player.play()
+        guard let currentItem else { return }
+        startupTime = ProcessInfo.processInfo.systemUptime
+        startPlayback(of: currentItem)
     }
 
     func stop() {
@@ -176,12 +195,10 @@ final class AVFoundationPlayer: NSObject, PlaybackEngine, AirPlayRouteProviding,
         queuedNextItem = nil
         queuedNextFailure = nil
         currentURL = nil
-        streamStartupTime = nil
-        waveformLevels = []
-        waveformURL = nil
-        waveformTask?.cancel()
+        startupObserver = nil
+        startupTime = nil
+        resetWaveform()
         timeSubject.send(0)
-        audioLevelsSubject.send(Array(repeating: 0, count: 32))
     }
 
     func seek(to time: TimeInterval) {
@@ -202,7 +219,7 @@ final class AVFoundationPlayer: NSObject, PlaybackEngine, AirPlayRouteProviding,
             .sink { [weak self, weak item] status in
                 guard let self, let item else { return }
                 if status == .readyToPlay, item === self.currentItem {
-                    self.logStreamStartup("ready")
+                    self.logStartup("ready")
                 }
                 guard status == .failed else { return }
                 let message = item.error?.localizedDescription ?? "This track could not be played."
@@ -216,10 +233,11 @@ final class AVFoundationPlayer: NSObject, PlaybackEngine, AirPlayRouteProviding,
             }
     }
 
-    private func logStreamStartup(_ stage: String) {
-        guard let streamStartupTime else { return }
-        let elapsed = ProcessInfo.processInfo.systemUptime - streamStartupTime
-        startupLogger.debug("Stream \(stage, privacy: .public) after \(elapsed, format: .fixed(precision: 3)) seconds")
+    private func logStartup(_ stage: String) {
+        guard let startupTime else { return }
+        let source = currentURL?.isFileURL == true ? "File" : "Stream"
+        let elapsed = ProcessInfo.processInfo.systemUptime - startupTime
+        startupLogger.info("\(source, privacy: .public) \(stage, privacy: .public) after \(elapsed, format: .fixed(precision: 3)) seconds")
     }
 
     private func removeStatusObserver(for item: AVPlayerItem) {
@@ -246,25 +264,26 @@ final class AVFoundationPlayer: NSObject, PlaybackEngine, AirPlayRouteProviding,
     private func makeItem(url: URL) -> AVPlayerItem {
         let asset = AVURLAsset(url: url, options: Self.assetOptions)
         let item = AVPlayerItem(asset: asset)
-        item.preferredForwardBufferDuration = 5
+        if !url.isFileURL { item.preferredForwardBufferDuration = 1 }
         return item
     }
 
-    private func beginWaveformAnalysis(for url: URL) {
+    private func resetWaveform() {
         waveformTask?.cancel()
+        waveformTask = nil
         waveformLevels = []
-        waveformURL = nil
         audioLevelsSubject.send(Array(repeating: 0, count: 32))
+    }
 
-        // Live streams have no finite waveform to scan. Keep their meter lightweight.
-        guard url.isFileURL else { return }
+    private func beginWaveformAnalysisIfNeeded() {
+        // Let the player get the first reads on slow volumes before decoding the whole file.
+        guard waveformTask == nil, let url = currentURL, url.isFileURL else { return }
 
         waveformTask = Task.detached(priority: .utility) { [weak self] in
             let levels = Self.analyzeWaveform(url: url, bucketCount: 512)
             guard !Task.isCancelled else { return }
             await MainActor.run {
-                guard let self, self.currentURL == url else { return }
-                self.waveformURL = url
+                guard let self, !Task.isCancelled, self.currentURL == url else { return }
                 self.waveformLevels = levels
                 self.publishAudioLevels(at: self.currentTime)
             }
@@ -391,6 +410,9 @@ final class AVFoundationPlayer: NSObject, PlaybackEngine, AirPlayRouteProviding,
                 }
 
                 self.currentItem = nextItem
+                self.currentURL = (nextItem.asset as? AVURLAsset)?.url
+                self.resetWaveform()
+                self.beginWaveformAnalysisIfNeeded()
                 self.queuedNextItem = nil
                 self.queuedNextFailure = nil
                 self.stateSubject.send(.playing)

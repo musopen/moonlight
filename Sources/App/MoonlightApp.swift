@@ -88,6 +88,7 @@ enum AppFontRegistrar {
 struct MoonlightApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var launcher = AppLauncher()
+    private let initialSize = MiniPlayerWindowMetrics.libraryFrame()?.size ?? MiniPlayerWindowMetrics.libraryFallbackSize
 
     var body: some Scene {
         WindowGroup {
@@ -107,10 +108,7 @@ struct MoonlightApp: App {
             }
         }
         .windowStyle(.hiddenTitleBar)
-        .defaultSize(
-            width: MiniPlayerWindowMetrics.libraryFallbackSize.width,
-            height: MiniPlayerWindowMetrics.libraryFallbackSize.height
-        )
+        .defaultSize(width: initialSize.width, height: initialSize.height)
         .commands {
             if let appState = launcher.appState {
                 MoonlightCommands(appState: appState)

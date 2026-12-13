@@ -332,7 +332,26 @@ final class PlaybackController: ObservableObject {
     }
 
     private func refreshedQueue(_ tracks: [Track]) -> [Track] {
-        tracks.map { refreshedTrack(for: $0) ?? $0 }
+        guard let byID = try? persistedTracks(with: Set(tracks.compactMap(\.dbId))) else { return tracks }
+        return tracks.map { track in track.dbId.flatMap { byID[$0] } ?? track }
+    }
+
+    private func persistedTracks(with ids: Set<Int64>) throws -> [Int64: Track] {
+        guard !ids.isEmpty else { return [:] }
+        // Refresh the queue in one read transaction, staying below SQLite's
+        // parameter limit even when playing the entire Songs list.
+        let keys = Array(ids)
+        return try db.read { db in
+            var records: [Int64: Track] = [:]
+            let batchSize = 900
+            for offset in stride(from: 0, to: keys.count, by: batchSize) {
+                let batch = keys[offset...].prefix(batchSize)
+                for track in try Track.fetchAll(db, keys: batch) {
+                    if let id = track.dbId { records[id] = track }
+                }
+            }
+            return records
+        }
     }
 
     private func shouldAcceptMediaCommand(_ command: MediaKeyCommand) -> Bool {
@@ -628,17 +647,7 @@ final class PlaybackController: ObservableObject {
     func refreshPersistedTracks() {
         let trackIds = Set((queue + (unshuffledQueue ?? []) + [currentTrack].compactMap { $0 }).compactMap(\.dbId))
         guard !trackIds.isEmpty else { return }
-        let placeholders = trackIds.map { _ in "?" }.joined(separator: ",")
-        let refreshed = (try? db.read { db in
-            try Track.fetchAll(
-                db,
-                sql: "SELECT * FROM tracks WHERE id IN (\(placeholders))",
-                arguments: StatementArguments(Array(trackIds))
-            )
-        }) ?? []
-        let byId = Dictionary(uniqueKeysWithValues: refreshed.compactMap { track in
-            track.dbId.map { ($0, track) }
-        })
+        guard let byId = try? persistedTracks(with: trackIds) else { return }
 
         queue = queue.compactMap { track in track.dbId.flatMap { byId[$0] } }
         unshuffledQueue = unshuffledQueue?.compactMap { track in track.dbId.flatMap { byId[$0] } }
