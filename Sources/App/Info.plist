@@ -2,6 +2,10 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>Share selected music with a nearby iPhone or iPad when you start a transfer.</string>
+    <key>NSBonjourServices</key>
+    <array><string>_moonlight-sync._tcp</string></array>
 	<key>MoonlightFeedbackURL</key>
 	<string>$(MOONLIGHT_FEEDBACK_URL)</string>
 	<key>MoonlightCloudKitContainer</key>

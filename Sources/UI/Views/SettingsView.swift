@@ -11,6 +11,7 @@ import UniformTypeIdentifiers
 enum SettingsTab: String, CaseIterable {
     case folders = "Folders"
     case sync = "iCloud Sync"
+    case devices = "Devices"
     case backups = "Backups & Recovery"
     case identity = "Identity & Recovery"
     case appearance = "Appearance"
@@ -26,6 +27,7 @@ enum SettingsTab: String, CaseIterable {
         switch self {
         case .folders: "folder"
         case .sync: "icloud"
+        case .devices: "iphone"
         case .backups: "externaldrive.badge.timemachine"
         case .identity: "link"
         case .appearance: "paintpalette"
@@ -155,6 +157,7 @@ struct SettingsView: View {
         switch selectedTab {
         case .folders: foldersContent
         case .sync: SyncSettingsView(appState: appState)
+        case .devices: DeviceTransferView(database: appState.db)
         case .backups: BackupSettingsView(appState: appState)
         case .identity: IdentityRecoveryView(appState: appState)
         case .appearance: appearanceContent
