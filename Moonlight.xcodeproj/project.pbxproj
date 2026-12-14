@@ -78,6 +78,7 @@
 		5D3E17AD338829BD208F66BA /* CloudKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 61A9311AB42BD455CF1045C5 /* CloudKit.framework */; };
 		5EA171A5D20695CFC6FA3D8A /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = B3382E6005D81CC8D218D6D7 /* Assets.xcassets */; };
 		5EDC8EB3C748A146571DA6F3 /* ArtworkView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E7C36B3D7EAA8A5CD998AEDA /* ArtworkView.swift */; };
+		5F4555C4A010A97E87E251A8 /* DeviceTransferView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 289288DEE9ABB02085D35C42 /* DeviceTransferView.swift */; };
 		604C03EFF22726A4C603A474 /* ContainerPathResolver.swift in Sources */ = {isa = PBXBuildFile; fileRef = BDAD5B8CEE809807EC5EC04B /* ContainerPathResolver.swift */; };
 		62220D2F86376C01C5D3E513 /* AboutMoonlightView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 70E216EF8E7D47B9BD126355 /* AboutMoonlightView.swift */; };
 		62C314623CDBB00EE78A30D3 /* HelpCenterView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1925C41D692E8E37B0D877DC /* HelpCenterView.swift */; };
@@ -261,6 +262,7 @@
 		2453FF47B6D0C91413E6922F /* UsageAnalyticsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UsageAnalyticsTests.swift; sourceTree = "<group>"; };
 		25106563DDC93A10424382EB /* DatabaseManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DatabaseManager.swift; sourceTree = "<group>"; };
 		2800B3A55E23AAADB93253AD /* Opus-BSD-3-Clause.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = "Opus-BSD-3-Clause.txt"; sourceTree = "<group>"; };
+		289288DEE9ABB02085D35C42 /* DeviceTransferView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceTransferView.swift; sourceTree = "<group>"; };
 		2AFC3AA7180BE03C75958B9C /* IdentityRepository.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IdentityRepository.swift; sourceTree = "<group>"; };
 		2EEA3C2A61FE7A6AEA56873E /* MetadataTagFileWriter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MetadataTagFileWriter.swift; sourceTree = "<group>"; };
 		30241482EC9D74D5AC830995 /* AudioToolbox.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = AudioToolbox.framework; path = System/Library/Frameworks/AudioToolbox.framework; sourceTree = SDKROOT; };
@@ -710,6 +712,7 @@
 				22042A0FC01C6E462AEC54AD /* ComposersView.swift */,
 				EC705FB0F9496CC14E969C3A /* ContactFeedbackToast.swift */,
 				A7126944B688C28E6F1DB617 /* ContactFeedbackView.swift */,
+				289288DEE9ABB02085D35C42 /* DeviceTransferView.swift */,
 				76F30014EB87ECA10DD48629 /* EmptyLibraryView.swift */,
 				F62E2B971FBE20C88D9BC05C /* FavoritesView.swift */,
 				4A2BBB37B1AD8B4FE510BA65 /* GenresView.swift */,
@@ -1222,6 +1225,7 @@
 				8F842A9818586D0C5060B780 /* ContentView.swift in Sources */,
 				6E89201693921324AA650093 /* DatabaseManager.swift in Sources */,
 				085ECCC6C9E4E2BEC6D067AE /* DesignSystem.swift in Sources */,
+				5F4555C4A010A97E87E251A8 /* DeviceTransferView.swift in Sources */,
 				0ED22FA41A3817790DA5AEA4 /* EmptyLibraryView.swift in Sources */,
 				0EC5D40B8859EE07CF1BB87E /* FavoritesView.swift in Sources */,
 				D6FED879DEC35B6FA61A03D4 /* FolderBookmarkStore.swift in Sources */,

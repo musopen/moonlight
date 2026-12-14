@@ -960,6 +960,22 @@ final class DatabaseTests: XCTestCase {
     }
 
     @discardableResult
+    func testPhoneSharingLimitsAlbumSelectionToItsArtist() throws {
+        for artist in ["A", "B"] {
+            let url = temporaryDirectory.appendingPathComponent(artist + ".mp3")
+            try Data([1, 2, 3]).write(to: url)
+            _ = try insertTrack(fileURL: url.absoluteString, title: artist, artist: artist, albumArtist: artist, album: "Live")
+        }
+        let library = try PhoneLibrary.read(db)
+        XCTAssertTrue(library.snapshot([], all: false).tracks.isEmpty)
+        XCTAssertEqual(library.snapshot([], all: true).tracks.count, 2)
+        let album = try XCTUnwrap(library.groups["Albums"]?.first { $0.name == "Live · A" })
+        let selected = library.snapshot([album.id], all: false)
+        XCTAssertEqual(selected.tracks.compactMap(\.artist), ["A"])
+        XCTAssertEqual(selected.tracks.first?.byteCount, 3)
+        XCTAssertFalse(try String(decoding: JSONEncoder().encode(selected), as: UTF8.self).contains(temporaryDirectory.path))
+    }
+
     private func insertTrack(
         fileURL: String,
         title: String,

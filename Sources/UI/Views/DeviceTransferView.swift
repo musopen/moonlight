@@ -81,7 +81,8 @@ struct PhoneLibrary {
         }
         for category in ["Albums", "Artists"] {
             let groups = Dictionary(grouping: library.songs.values) { song in
-                category == "Albums" ? song.album ?? "Unknown Album" : song.albumArtist ?? song.artist ?? "Unknown Artist"
+                let artist = song.albumArtist ?? song.artist ?? "Unknown Artist"
+                return category == "Albums" ? (song.album ?? "Unknown Album") + " · " + artist : artist
             }
             library.groups[category] = groups.map { title, songs in
                 Choice(id: category + title, name: title, tracks: Set(songs.map(\.trackSyncID)))

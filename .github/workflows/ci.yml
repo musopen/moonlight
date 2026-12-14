@@ -53,10 +53,6 @@ jobs:
 
       - name: Generate Xcode project
         run: xcodegen generate
-      - uses: actions/upload-artifact@v4
-        with:
-          name: mac-project
-          path: Moonlight.xcodeproj/project.pbxproj
 
       - name: Resolve SPM dependencies
         run: |
