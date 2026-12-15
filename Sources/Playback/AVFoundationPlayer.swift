@@ -2,8 +2,7 @@
 //
 // The Mac's audio player: it actually plays track files using Apple's built-in media framework. It
 // reports play/pause state and playback position, lines up the next song in advance for gapless
-// playback, and reports errors for files that cannot play. It also measures the loudness of each
-// song to drive the on-screen level meter, and exposes the current audio output for AirPlay.
+// playback, and reports errors for files that cannot play. It exposes the current audio output for AirPlay.
 
 import AVFoundation
 import Combine
@@ -11,22 +10,19 @@ import Foundation
 import OSLog
 
 @MainActor
-final class AVFoundationPlayer: NSObject, PlaybackEngine, AirPlayRouteProviding, AudioLevelProviding {
+final class AVFoundationPlayer: NSObject, PlaybackEngine, AirPlayRouteProviding {
     private let player = AVQueuePlayer()
     private var timeObserver: Any?
     private var currentItem: AVPlayerItem?
     private var queuedNextItem: AVPlayerItem?
+    private var deferredNextURL: URL?
     private var currentURL: URL?
-    private var waveformLevels: [Float] = []
-    private var waveformTask: Task<Void, Never>?
-    private var currentVolume: Float = 1.0
     private var startupObserver: AnyCancellable?
     private var startupTime: TimeInterval?
     private let startupLogger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "Moonlight", category: "PlaybackStartup")
 
     private let stateSubject = CurrentValueSubject<PlaybackState, Never>(.stopped)
     private let timeSubject = CurrentValueSubject<TimeInterval, Never>(0)
-    private let audioLevelsSubject = CurrentValueSubject<[Float], Never>(Array(repeating: 0, count: 32))
     private let itemTransitionSubject = PassthroughSubject<Void, Never>()
     private let externalPlaybackActiveSubject = CurrentValueSubject<Bool, Never>(false)
     private let audioOutputDeviceUniqueIDSubject = CurrentValueSubject<String?, Never>(nil)
@@ -45,7 +41,6 @@ final class AVFoundationPlayer: NSObject, PlaybackEngine, AirPlayRouteProviding,
     }
     var statePublisher: AnyPublisher<PlaybackState, Never> { stateSubject.eraseToAnyPublisher() }
     var timePublisher: AnyPublisher<TimeInterval, Never> { timeSubject.eraseToAnyPublisher() }
-    var audioLevelsPublisher: AnyPublisher<[Float], Never> { audioLevelsSubject.eraseToAnyPublisher() }
     var itemTransitionPublisher: AnyPublisher<Void, Never> { itemTransitionSubject.eraseToAnyPublisher() }
     var airPlayRoutePickerPlayer: AVPlayer { player }
     var externalPlaybackActive: Bool { player.isExternalPlaybackActive }
@@ -96,7 +91,9 @@ final class AVFoundationPlayer: NSObject, PlaybackEngine, AirPlayRouteProviding,
                     self.startupTime = nil
                     self.startupObserver = nil
                     if self.state != .playing { self.stateSubject.send(.playing) }
-                    self.beginWaveformAnalysisIfNeeded()
+                    if let url = self.deferredNextURL {
+                        self.prepareNext(url: url)
+                    }
                 case .waitingToPlayAtSpecifiedRate:
                     if self.state == .playing { self.stateSubject.send(.loading) }
                 default:
@@ -112,7 +109,6 @@ final class AVFoundationPlayer: NSObject, PlaybackEngine, AirPlayRouteProviding,
             Task { @MainActor in
                 guard let self, time.seconds.isFinite else { return }
                 self.timeSubject.send(time.seconds)
-                self.publishAudioLevels(at: time.seconds)
             }
         }
 
@@ -132,11 +128,10 @@ final class AVFoundationPlayer: NSObject, PlaybackEngine, AirPlayRouteProviding,
         queuedNextItem = nil
         queuedNextFailure = nil
         currentURL = url
-        resetWaveform()
         player.insert(item, after: nil)
         observeStatus(of: item)
+        deferredNextURL = nextURL
         startPlayback(of: item)
-        prepareNext(url: nextURL)
     }
 
     private func startPlayback(of item: AVPlayerItem) {
@@ -153,10 +148,12 @@ final class AVFoundationPlayer: NSObject, PlaybackEngine, AirPlayRouteProviding,
                       self.player.timeControlStatus == .waitingToPlayAtSpecifiedRate else { return }
                 self.player.playImmediately(atRate: 1)
             }
+        PlaybackTrace.mark("AVPlayer.play")
         player.play()
     }
 
     func prepareNext(url: URL?) {
+        deferredNextURL = nil
         if let queuedNextItem {
             player.remove(queuedNextItem)
             removeStatusObserver(for: queuedNextItem)
@@ -165,6 +162,11 @@ final class AVFoundationPlayer: NSObject, PlaybackEngine, AirPlayRouteProviding,
         queuedNextFailure = nil
 
         guard let currentItem, let url else { return }
+        if state == .loading {
+            deferredNextURL = url
+            return
+        }
+        PlaybackTrace.mark("preparing next")
         let item = makeItem(url: url)
         guard player.canInsert(item, after: currentItem) else { return }
         player.insert(item, after: currentItem)
@@ -177,7 +179,6 @@ final class AVFoundationPlayer: NSObject, PlaybackEngine, AirPlayRouteProviding,
         startupTime = nil
         player.pause()
         stateSubject.send(.paused)
-        audioLevelsSubject.send(Array(repeating: 0, count: 32))
     }
 
     func resume() {
@@ -198,10 +199,10 @@ final class AVFoundationPlayer: NSObject, PlaybackEngine, AirPlayRouteProviding,
         currentItem = nil
         queuedNextItem = nil
         queuedNextFailure = nil
+        deferredNextURL = nil
         currentURL = nil
         startupObserver = nil
         startupTime = nil
-        resetWaveform()
         timeSubject.send(0)
     }
 
@@ -211,9 +212,7 @@ final class AVFoundationPlayer: NSObject, PlaybackEngine, AirPlayRouteProviding,
     }
 
     func setVolume(_ volume: Float) {
-        currentVolume = max(0, min(1, volume))
-        player.volume = currentVolume
-        publishAudioLevels(at: currentTime)
+        player.volume = max(0, min(1, volume))
     }
 
     private func observeStatus(of item: AVPlayerItem) {
@@ -238,6 +237,7 @@ final class AVFoundationPlayer: NSObject, PlaybackEngine, AirPlayRouteProviding,
     }
 
     private func logStartup(_ stage: String) {
+        PlaybackTrace.mark(stage)
         guard let startupTime else { return }
         let source = currentURL?.isFileURL == true ? "File" : "Stream"
         let elapsed = ProcessInfo.processInfo.systemUptime - startupTime
@@ -272,129 +272,6 @@ final class AVFoundationPlayer: NSObject, PlaybackEngine, AirPlayRouteProviding,
         return item
     }
 
-    private func resetWaveform() {
-        waveformTask?.cancel()
-        waveformTask = nil
-        waveformLevels = []
-        audioLevelsSubject.send(Array(repeating: 0, count: 32))
-    }
-
-    private func beginWaveformAnalysisIfNeeded() {
-        // Let the player get the first reads on slow volumes before decoding the whole file.
-        guard waveformTask == nil, let url = currentURL, url.isFileURL else { return }
-
-        waveformTask = Task.detached(priority: .utility) { [weak self] in
-            let levels = await Self.analyzeWaveform(url: url, bucketCount: 512)
-            guard !Task.isCancelled else { return }
-            await MainActor.run { [weak self] in
-                guard let self, !Task.isCancelled, self.currentURL == url else { return }
-                self.waveformLevels = levels
-                self.publishAudioLevels(at: self.currentTime)
-            }
-        }
-    }
-
-    private func publishAudioLevels(at time: TimeInterval) {
-        guard time.isFinite, state == .playing, currentVolume > 0.001 else {
-            audioLevelsSubject.send(Array(repeating: 0, count: 32))
-            return
-        }
-
-        guard !waveformLevels.isEmpty else {
-            audioLevelsSubject.send(Self.idleLevels(at: time).map { $0 * currentVolume })
-            return
-        }
-
-        let duration = max(self.duration, 0.1)
-        let center = Int(min(1, max(0, time / duration)) * Double(waveformLevels.count - 1))
-        let barCount = 32
-        let half = barCount / 2
-        let bars = (0..<barCount).map { index -> Float in
-            let sourceIndex = min(waveformLevels.count - 1, max(0, center - half + index))
-            let localMotion = Float(0.92 + 0.08 * sin(time * 12.0 + Double(index) * 0.73))
-            return min(1, waveformLevels[sourceIndex] * localMotion * currentVolume)
-        }
-        audioLevelsSubject.send(bars)
-    }
-
-    private static func idleLevels(at time: TimeInterval) -> [Float] {
-        (0..<32).map { index -> Float in
-            let phase = time * 2.0 + Double(index) * 0.55
-            let value = 0.10 + 0.04 * (sin(phase) + 1.0)
-            return Float(value)
-        }
-    }
-
-    private nonisolated static func analyzeWaveform(url: URL, bucketCount: Int) async -> [Float] {
-        let asset = AVURLAsset(url: url)
-        guard let track = try? await asset.loadTracks(withMediaType: .audio).first,
-              let seconds = try? await asset.load(.duration).seconds, seconds.isFinite, seconds > 0 else {
-            return Array(repeating: 0, count: bucketCount)
-        }
-
-        let duration = max(seconds, 0.1)
-        let outputSettings: [String: Any] = [
-            AVFormatIDKey: kAudioFormatLinearPCM,
-            AVLinearPCMIsFloatKey: true,
-            AVLinearPCMBitDepthKey: 32
-        ]
-
-        do {
-            let reader = try AVAssetReader(asset: asset)
-            guard !Task.isCancelled else { return Array(repeating: 0, count: bucketCount) }
-
-            let output = AVAssetReaderTrackOutput(track: track, outputSettings: outputSettings)
-            output.alwaysCopiesSampleData = false
-            guard reader.canAdd(output) else { return Array(repeating: 0, count: bucketCount) }
-            reader.add(output)
-            guard reader.startReading() else { return Array(repeating: 0, count: bucketCount) }
-
-            var sumSquares = Array(repeating: Double(0), count: bucketCount)
-            var sampleCounts = Array(repeating: Int(0), count: bucketCount)
-
-            while !Task.isCancelled, let sampleBuffer = output.copyNextSampleBuffer() {
-                let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer).seconds
-                let sampleDuration = CMSampleBufferGetDuration(sampleBuffer).seconds
-                guard pts.isFinite, sampleDuration.isFinite, let blockBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { continue }
-
-                var length = 0
-                var dataPointer: UnsafeMutablePointer<Int8>?
-                guard CMBlockBufferGetDataPointer(blockBuffer, atOffset: 0, lengthAtOffsetOut: &length, totalLengthOut: nil, dataPointerOut: &dataPointer) == noErr,
-                      let dataPointer,
-                      length > 0
-                else { continue }
-
-                let sampleCount = length / MemoryLayout<Float>.size
-                let bytes = UnsafeRawPointer(dataPointer)
-                let sampleStride = max(1, sampleCount / 256)
-
-                for sampleIndex in stride(from: 0, to: sampleCount, by: sampleStride) {
-                    let progress = min(0.999, max(0, (pts + sampleDuration * Double(sampleIndex) / Double(max(1, sampleCount))) / duration))
-                    let bucket = min(bucketCount - 1, max(0, Int(progress * Double(bucketCount))))
-                    let sample = max(-1, min(1, Double(bytes.loadUnaligned(fromByteOffset: sampleIndex * MemoryLayout<Float>.size, as: Float.self))))
-                    sumSquares[bucket] += sample * sample
-                    sampleCounts[bucket] += 1
-                }
-            }
-
-            // `cancelReading()` must not be called here from another thread while
-            // `copyNextSampleBuffer()` is active. On macOS 26, that concurrent
-            // teardown can crash inside AVFoundation. A cancelled waveform is
-            // disposable, so cooperative cancellation can safely wait for the
-            // current sample read to complete before this reader is released.
-            guard !Task.isCancelled else { return Array(repeating: 0, count: bucketCount) }
-
-            let rawLevels = zip(sumSquares, sampleCounts).map { sum, count -> Float in
-                guard count > 0 else { return 0 }
-                return Float(sqrt(sum / Double(count)))
-            }
-            let maxLevel = max(rawLevels.max() ?? 0, 0.001)
-            return rawLevels.map { min(1, pow($0 / maxLevel, 0.62)) }
-        } catch {
-            return Array(repeating: 0, count: bucketCount)
-        }
-    }
-
     private func itemDidFinish(_ finishedItem: AVPlayerItem) {
         guard finishedItem === currentItem else { return }
 
@@ -415,8 +292,6 @@ final class AVFoundationPlayer: NSObject, PlaybackEngine, AirPlayRouteProviding,
 
                 self.currentItem = nextItem
                 self.currentURL = (nextItem.asset as? AVURLAsset)?.url
-                self.resetWaveform()
-                self.beginWaveformAnalysisIfNeeded()
                 self.queuedNextItem = nil
                 self.queuedNextFailure = nil
                 self.stateSubject.send(self.player.timeControlStatus == .playing ? .playing : .loading)
@@ -431,6 +306,5 @@ final class AVFoundationPlayer: NSObject, PlaybackEngine, AirPlayRouteProviding,
         if let observer = timeObserver {
             player.removeTimeObserver(observer)
         }
-        waveformTask?.cancel()
     }
 }

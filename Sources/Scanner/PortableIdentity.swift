@@ -296,7 +296,11 @@ actor PortableIdentityTagger {
     private let db: DatabaseManager
     private let fileManager: FileManager
 
-    init(db: DatabaseManager, fileManager: FileManager = .default) {
+    private let waitForPlayback: @Sendable () async -> Void
+
+    init(db: DatabaseManager, fileManager: FileManager = .default,
+         waitForPlayback: @escaping @Sendable () async -> Void = {}) {
+        self.waitForPlayback = waitForPlayback
         self.db = db
         self.fileManager = fileManager
     }
@@ -389,6 +393,7 @@ actor PortableIdentityTagger {
         }) ?? []
         var processed = false
         for job in jobs {
+            await waitForPlayback()
             guard !Task.isCancelled else { return false }
             let id: String = job["physical_file_id"]
             // Folder removal may have cancelled this job since the batch was read.

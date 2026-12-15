@@ -10,6 +10,32 @@ import AppKit
 import CoreText
 import OSLog
 
+enum PlaybackTrace {
+    #if DEBUG
+    static let enabled = CommandLine.arguments.contains("--trace-playback")
+    #else
+    static let enabled = false
+    #endif
+
+    static func mark(_ message: @autoclosure () -> String) {
+        guard enabled else { return }
+        let milliseconds = Int(ProcessInfo.processInfo.systemUptime * 1000)
+        let line = "Playback \(milliseconds)ms \(message())\n"
+        FileHandle.standardOutput.write(Data(line.utf8))
+    }
+
+    @MainActor
+    static func start() {
+        guard enabled else { return }
+        mark("opening library")
+        NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseUp, .keyDown]) { event in
+            let delay = Int((ProcessInfo.processInfo.systemUptime - event.timestamp) * 1000)
+            mark("input \(event.type) deliveryDelay=\(delay)ms")
+            return event
+        }
+    }
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate {
     weak var cloudSync: CloudKitSyncCoordinator?
     private let cloudPushLog = Logger(subsystem: "com.musopen.moonlight", category: "CloudKitPush")
@@ -147,6 +173,7 @@ private final class AppLauncher: ObservableObject {
     }
 
     init() {
+        PlaybackTrace.start()
         open()
     }
 
@@ -158,7 +185,9 @@ private final class AppLauncher: ObservableObject {
                     try DatabaseManager()
                 }
                 guard let self else { return }
+                PlaybackTrace.mark("database open")
                 state = .ready(AppState(db: database, startBackgroundTasks: true))
+                PlaybackTrace.mark("app state ready")
             } catch {
                 self?.state = .failed(error.localizedDescription)
             }
