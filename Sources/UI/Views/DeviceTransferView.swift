@@ -36,11 +36,14 @@ struct PhoneLibrary {
         var trackNumber: Int?
         var discNumber: Int?
         var duration: Double?
+        var audioHash: String?
+        var originalFilename: String?
     }
     struct Snapshot: Codable {
         var protocolVersion = 1
         var generatedAt = Date()
         var libraryName = "Moonlight"
+        var sourceID: String?
         var tracks: [Song]
         var playlists: [ListInfo]
     }
@@ -68,7 +71,7 @@ struct PhoneLibrary {
             let id = track.trackSyncId
             guard UUID(uuidString: id) != nil, library.files[id] == nil,
                   let url = URL(string: track.fileURL), url.isFileURL,
-                  ["mp3","flac","m4a","ogg","opus"].contains(url.pathExtension.lowercased()),
+                  ["mp3","flac","m4a","ogg","opus","wav","aif","aiff","aac","alac","m4b","caf"].contains(url.pathExtension.lowercased()),
                   let properties = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
                   properties.isRegularFile == true, let size = properties.fileSize, size > 0 else { continue }
             library.files[id] = url
@@ -77,7 +80,7 @@ struct PhoneLibrary {
                                      format: ext, title: track.title, artist: track.artist, album: track.album,
                                      albumArtist: track.albumArtist, composer: track.composer, genre: track.genre,
                                      year: track.year, trackNumber: track.trackNumber, discNumber: track.discNumber,
-                                     duration: track.duration)
+                                     duration: track.duration, originalFilename: url.lastPathComponent)
         }
         for category in ["Albums", "Artists"] {
             let groups = Dictionary(grouping: library.songs.values) { song in
@@ -156,7 +159,26 @@ private struct PhoneChannel {
         guard case .hello(let hello) = try await request(), hello.protocolVersion == 1 else {
             throw CocoaError(.coderReadCorrupt)
         }
-        try await send(.manifest(selection))
+        var manifest = selection
+        let key = "MoonlightTransferSource"
+        let sourceID = UserDefaults.standard.string(forKey: key) ?? UUID().uuidString
+        UserDefaults.standard.set(sourceID, forKey: key)
+        manifest.sourceID = sourceID
+        // Read only selected local files. Verify the receiver gets the same
+        // bytes even when an edit leaves file size unchanged.
+        for index in manifest.tracks.indices {
+            let id = manifest.tracks[index].trackSyncID
+            guard let url = files[id] else { throw CocoaError(.fileNoSuchFile) }
+            let file = try FileHandle(forReadingFrom: url)
+            defer { try? file.close() }
+            var digest = SHA256()
+            while let chunk = try file.read(upToCount: 512 * 1024), !chunk.isEmpty {
+                try Task.checkCancellation()
+                digest.update(data: chunk)
+            }
+            manifest.tracks[index].audioHash = digest.finalize().map { String(format: "%02x", $0) }.joined()
+        }
+        try await send(.manifest(manifest))
         let allowed = Dictionary(uniqueKeysWithValues: selection.tracks.map { ($0.trackSyncID, $0) })
         while true {
             let message = try await request()
