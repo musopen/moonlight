@@ -1,3 +1,4 @@
+import CoreServices
 import AppKit
 import GRDB
 import SPFKMetadata
@@ -551,6 +552,123 @@ final class ScannerTests: XCTestCase {
         try data.write(to: artwork)
 
         XCTAssertEqual(ArtworkExtractor.folderImage(for: track), data)
+    }
+
+    func testAttributeOnlyEventsDoNotTriggerScans() {
+        let attributes = UInt32(kFSEventStreamEventFlagItemXattrMod | kFSEventStreamEventFlagItemIsFile)
+        XCTAssertFalse(LibraryFolderChangeMonitor.affectsContents(attributes))
+        XCTAssertTrue(LibraryFolderChangeMonitor.affectsContents(attributes | UInt32(kFSEventStreamEventFlagItemModified)))
+    }
+
+    @MainActor
+    func testFolderMonitorReplaysOfflineAddition() async throws {
+        let root = try LibraryFolderChangeMonitor.canonicalDirectory(makeTemporaryDirectory())
+        defer { try? FileManager.default.removeItem(at: root) }
+        let db = makeTemporaryDatabase()
+        let folderID = try insertFolder(url: root, db: db)
+        let folders = [(url: root, id: folderID)]
+        let monitor = LibraryFolderChangeMonitor()
+        monitor.start(folders: folders, db: db) { _, _, changes, done in
+            XCTAssertNil(changes)
+            done(true)
+        }
+        monitor.start(folders: [], db: db) { _, _, _, _ in XCTFail() }
+        let cursor = try db.read { db in
+            try String.fetchOne(db, sql: "SELECT value FROM settings WHERE key LIKE 'scan.cursor.%'")
+        }
+        guard cursor != nil else { throw XCTSkip("Volume has no persistent file event history") }
+        let added = root.appendingPathComponent("offline.wav")
+        try makeMinimalWAVData().write(to: added)
+        let replayed = expectation(description: "Scoped offline event")
+        monitor.start(folders: folders, db: db) { _, _, changes, done in
+            XCTAssertNotNil(changes)
+            if changes?.files.contains(added) == true { replayed.fulfill() }
+            done(true)
+        }
+        await fulfillment(of: [replayed], timeout: 10)
+        monitor.start(folders: [], db: db) { _, _, _, _ in XCTFail() }
+    }
+
+    @MainActor
+    func testLiveAlbumLifecycle() async throws {
+        let root = try LibraryFolderChangeMonitor.canonicalDirectory(makeTemporaryDirectory())
+        defer { try? FileManager.default.removeItem(at: root) }
+        let db = makeTemporaryDatabase()
+        let folderID = try insertFolder(url: root, db: db)
+        let scanner = LibraryScanner(db: db)
+        let monitor = LibraryFolderChangeMonitor()
+        defer { monitor.start(folders: [], db: db) { _, _, _, _ in XCTFail() } }
+        let baseline = expectation(description: "Initial library scan")
+        var updates = 0
+        monitor.start(folders: [(root, folderID)], db: db) { url, id, changes, done in
+            Task {
+                let result = await scanner.scan(folderURL: url, folderId: id, trigger: .live,
+                                                changes: changes) { _ in }
+                let success = result?.failed == false && result?.errorCount == 0
+                XCTAssertTrue(success)
+                done(success)
+                if changes == nil { baseline.fulfill() } else { updates += 1 }
+            }
+        }
+        await fulfillment(of: [baseline], timeout: 10)
+        guard try db.read({ try String.fetchOne($0, sql: "SELECT value FROM settings WHERE key LIKE 'scan.cursor.%'") }) != nil
+        else { throw XCTSkip("Volume has no persistent file event history") }
+
+        func waitForAlbum(_ directory: URL?) async throws {
+            let expected = directory.map { [$0.appendingPathComponent("test.wav").absoluteString] } ?? []
+            for _ in 0..<100 {
+                let available = try db.read {
+                    try String.fetchAll($0, sql: "SELECT file_url FROM tracks WHERE availability_status = 'available'")
+                }
+                if available == expected { return }
+                try await Task.sleep(for: .milliseconds(100))
+            }
+            XCTFail("Library did not converge to \(expected)")
+        }
+
+        let album = root.appendingPathComponent("Album", isDirectory: true)
+        let renamed = root.appendingPathComponent("Renamed", isDirectory: true)
+        try FileManager.default.createDirectory(at: album, withIntermediateDirectories: false)
+        try makeMinimalWAVData().write(to: album.appendingPathComponent("test.wav"))
+        try await waitForAlbum(album)
+        try FileManager.default.moveItem(at: album, to: renamed)
+        try await waitForAlbum(renamed)
+        try FileManager.default.removeItem(at: renamed)
+        try await waitForAlbum(nil)
+        XCTAssertGreaterThanOrEqual(updates, 3)
+    }
+
+    func testLiveScanOnlyReconcilesReportedPaths() async throws {
+        let root = try LibraryFolderChangeMonitor.canonicalDirectory(makeTemporaryDirectory())
+        defer { try? FileManager.default.removeItem(at: root) }
+        let db = makeTemporaryDatabase()
+        let folderID = try insertFolder(url: root, db: db)
+        let scanner = LibraryScanner(db: db)
+        let album = root.appendingPathComponent("Album", isDirectory: true)
+        try FileManager.default.createDirectory(at: album, withIntermediateDirectories: true)
+        let removed = root.appendingPathComponent("old.wav")
+        let unrelated = root.appendingPathComponent("other.wav")
+        let nested = album.appendingPathComponent("disc.wav")
+        for url in [removed, unrelated, nested] { try makeMinimalWAVData().write(to: url) }
+        _ = await scanner.scan(folderURL: root, folderId: folderID) { _ in }
+
+        let added = root.appendingPathComponent("new.wav")
+        try makeMinimalWAVData().write(to: added)
+        try FileManager.default.removeItem(at: removed)
+        let update = await scanner.scan(folderURL: root, folderId: folderID, mode: .liveIncremental,
+                                        trigger: .live, changes: ScanChanges(files: [added, removed])) { _ in }
+        XCTAssertEqual(update?.totalFiles, 1)
+        XCTAssertEqual(update?.changedFiles, 1)
+        XCTAssertEqual(update?.missingFiles, 1)
+
+        try FileManager.default.removeItem(at: album)
+        let deletion = await scanner.scan(folderURL: root, folderId: folderID, mode: .liveIncremental,
+                                          trigger: .live, changes: ScanChanges(directories: [album])) { _ in }
+        XCTAssertEqual(deletion?.missingFiles, 1)
+        let available = try db.read { db in
+            try String.fetchAll(db, sql: "SELECT file_url FROM tracks WHERE availability_status = 'available'")
+        }
+        XCTAssertEqual(Set(available), [unrelated.absoluteString, added.absoluteString])
     }
 
     func testIncrementalScanSkipsUnchangedFiles() async throws {

@@ -34,10 +34,6 @@ protocol PlaybackEngine: AnyObject {
     func setVolume(_ volume: Float)
 }
 
-protocol AudioLevelProviding {
-    var audioLevelsPublisher: AnyPublisher<[Float], Never> { get }
-}
-
 extension PlaybackEngine {
     func play(url: URL) throws {
         try play(url: url, nextURL: nil)

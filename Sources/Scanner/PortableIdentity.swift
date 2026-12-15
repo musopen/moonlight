@@ -286,7 +286,12 @@ actor PortableIdentityTagger {
     private let db: DatabaseManager
     private let fileManager: FileManager
 
-    init(db: DatabaseManager, fileManager: FileManager = .default) {
+    private let waitForPlayback: @Sendable () async -> Void
+    private var draining = false
+
+    init(db: DatabaseManager, fileManager: FileManager = .default,
+         waitForPlayback: @escaping @Sendable () async -> Void = {}) {
+        self.waitForPlayback = waitForPlayback
         self.db = db
         self.fileManager = fileManager
     }
@@ -358,10 +363,17 @@ actor PortableIdentityTagger {
                 LIMIT ?
             """, arguments: [Date(), limit])
         }) ?? []
-        for job in jobs { await process(job) }
+        for job in jobs {
+            await waitForPlayback()
+            guard !Task.isCancelled else { return }
+            await process(job)
+        }
     }
 
     func drainPending(batchSize: Int = 2) async {
+        guard !draining else { return }
+        draining = true
+        defer { draining = false }
         while !Task.isCancelled {
             let runnable = (try? db.read { database in
                 try Int.fetchOne(database, sql: """

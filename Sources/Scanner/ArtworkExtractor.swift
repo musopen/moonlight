@@ -91,6 +91,16 @@ enum ArtworkExtractor {
             .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
     }
 
+    static func affectedAlbumDirectory(for url: URL) -> URL? {
+        if artworkSubfolders.contains(url.lastPathComponent.lowercased()) {
+            return url.deletingLastPathComponent()
+        }
+        guard isFolderArtworkCandidate(url) else { return nil }
+        let directory = url.deletingLastPathComponent()
+        return artworkSubfolders.contains(directory.lastPathComponent.lowercased())
+            ? directory.deletingLastPathComponent() : directory
+    }
+
     private static func isFolderArtworkCandidate(_ url: URL) -> Bool {
         let name = url.deletingPathExtension().lastPathComponent.lowercased()
         let ext = url.pathExtension.lowercased()

@@ -8,11 +8,22 @@
 import Foundation
 import GRDB
 
+struct ScanChanges: Hashable {
+    var files = Set<URL>()
+    var directories = Set<URL>()
+    var artworkDirectories = Set<URL>()
+
+    var isEmpty: Bool { files.isEmpty && directories.isEmpty && artworkDirectories.isEmpty }
+}
+
 actor LibraryScanner {
     private let db: DatabaseManager
     private(set) var isScanning = false
 
-    init(db: DatabaseManager) {
+    private let waitForPlayback: @Sendable () async -> Void
+
+    init(db: DatabaseManager, waitForPlayback: @escaping @Sendable () async -> Void = {}) {
+        self.waitForPlayback = waitForPlayback
         self.db = db
     }
 
@@ -21,6 +32,7 @@ actor LibraryScanner {
         folderId: Int64? = nil,
         mode: ScanMode = .incremental,
         trigger: ScanTrigger = .manual,
+        changes: ScanChanges? = nil,
         onProgress: @escaping @Sendable (ScanSummary) -> Void
     ) async -> ScanSummary? {
         guard !isScanning else { return nil }
@@ -51,20 +63,46 @@ actor LibraryScanner {
         }
         defer { folderURL.stopAccessingSecurityScopedResource() }
 
-        // A process kill cannot run the tagger's defer cleanup. Launch scans
-        // remove only UUID-shaped Moonlight rewrite temps old enough that no live
-        // tagging operation can still own them.
-        _ = try? PortableIdentityTagger.sweepOrphanedTemporaryFiles(
-            in: folderURL,
-            olderThan: 24 * 60 * 60
-        )
-
-        guard let urls = enumerateAudioFiles(in: folderURL) else {
+        await waitForPlayback()
+        let urls: [URL]
+        var forceRefresh = Set<URL>()
+        do {
+            if let changes {
+                var files = Set<URL>()
+                for file in changes.files {
+                    guard try exists(file) else { continue }
+                    let values = try file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+                    if values.isRegularFile == true && values.isSymbolicLink != true { files.insert(file) }
+                }
+                for directory in changes.directories.union(changes.artworkDirectories) {
+                    await waitForPlayback()
+                    guard try exists(directory) else { continue }
+                    guard let contents = enumerateAudioFiles(in: directory) else {
+                        throw CocoaError(.fileReadUnknown)
+                    }
+                    files.formUnion(contents)
+                    if changes.artworkDirectories.contains(directory) {
+                        forceRefresh.formUnion(contents)
+                    }
+                }
+                urls = Array(files)
+            } else {
+                _ = try? PortableIdentityTagger.sweepOrphanedTemporaryFiles(
+                    in: folderURL, olderThan: 24 * 60 * 60
+                )
+                guard let contents = enumerateAudioFiles(in: folderURL) else {
+                    throw CocoaError(.fileReadUnknown)
+                }
+                urls = contents
+            }
+            guard try exists(folderURL), scanJobId != nil else { throw CocoaError(.fileReadUnknown) }
+        } catch {
             let message = "Could not completely enumerate library folder"
             summary.failureMessage = message
             markScanFailed(jobId: scanJobId, message: message, summary: summary)
             return summary
         }
+
         summary.totalFiles = urls.count
         updateScanTotals(jobId: scanJobId, summary: summary)
         onProgress(summary)
@@ -73,7 +111,8 @@ actor LibraryScanner {
         let jobId = scanJobId
         let shouldSkipUnchanged = mode.skipsUnchangedFiles
 
-        let maxConcurrent = max(4, ProcessInfo.processInfo.activeProcessorCount * 2)
+        let internalDrive = try? folderURL.resourceValues(forKeys: [.volumeIsInternalKey]).volumeIsInternal
+        let maxConcurrent = internalDrive == true ? 4 : 2
         var inFlight = 0
 
         await withTaskGroup(of: ScanFileResult.self) { group in
@@ -86,6 +125,9 @@ actor LibraryScanner {
                     }
                 }
 
+                await waitForPlayback()
+                guard !Task.isCancelled else { break }
+                let canSkip = shouldSkipUnchanged && !forceRefresh.contains(url)
                 inFlight += 1
                 group.addTask {
                     await Self.scanFile(
@@ -93,7 +135,7 @@ actor LibraryScanner {
                         db: localDB,
                         folderId: folderId,
                         jobId: jobId,
-                        shouldSkipUnchanged: shouldSkipUnchanged
+                        shouldSkipUnchanged: canSkip
                     )
                 }
             }
@@ -111,16 +153,16 @@ actor LibraryScanner {
             return summary
         }
 
-        if let folderId, let scanJobId {
-            summary.missingFiles = Self.markMissingTracks(
-                folderId: folderId,
-                excludingScanJobId: scanJobId,
-                db: db
-            )
-        }
-
+        await waitForPlayback()
         do {
+            guard try exists(folderURL) else { throw CocoaError(.fileReadNoSuchFile) }
             try db.write { db in
+                if let folderId, let scanJobId {
+                    summary.missingFiles = try Self.markMissingTracks(
+                        folderId: folderId, excludingScanJobId: scanJobId, changes: changes, db: db
+                    )
+                }
+                guard summary.hasLibraryChanges || mode == .fullRebuild || trigger == .manual else { return }
                 // CloudKit may have already downloaded annotations before this
                 // device sees the corresponding audio file. A scan turns the
                 // sync placeholder into an available track, so reapply the
@@ -880,22 +922,45 @@ actor LibraryScanner {
         """)
     }
 
+    // Permission and I/O errors must never be interpreted as deletions.
+    private func exists(_ url: URL) throws -> Bool {
+        do {
+            return try url.checkResourceIsReachable()
+        } catch CocoaError.fileReadNoSuchFile, CocoaError.fileNoSuchFile {
+            return false
+        }
+    }
+
     private static func markMissingTracks(
         folderId: Int64,
         excludingScanJobId scanJobId: Int64,
-        db: DatabaseManager
-    ) -> Int {
-        (try? db.write { db -> Int in
-            try db.execute(sql: """
-                UPDATE tracks
-                SET availability_status = 'missing',
-                    missing_since = COALESCE(missing_since, ?)
-                WHERE folder_id = ?
-                  AND availability_status = 'available'
-                  AND (last_seen_scan_id IS NULL OR last_seen_scan_id != ?)
-            """, arguments: [Date(), folderId, scanJobId])
+        changes: ScanChanges?,
+        db: Database
+    ) throws -> Int {
+        let sql = """
+            UPDATE tracks
+            SET availability_status = 'missing', missing_since = COALESCE(missing_since, ?)
+            WHERE folder_id = ? AND availability_status = 'available'
+              AND (last_seen_scan_id IS NULL OR last_seen_scan_id != ?)
+            """
+        let arguments: StatementArguments = [Date(), folderId, scanJobId]
+        guard let changes else {
+            try db.execute(sql: sql, arguments: arguments)
             return db.changesCount
-        }) ?? 0
+        }
+
+        // Only paths covered by this batch have meaningful last_seen_scan_id values.
+        var count = 0
+        for url in changes.files {
+            try db.execute(sql: sql + " AND file_url = ?", arguments: arguments + [url.absoluteString])
+            count += db.changesCount
+        }
+        for directory in changes.directories {
+            let prefix = directory.absoluteString.hasSuffix("/") ? directory.absoluteString : directory.absoluteString + "/"
+            try db.execute(sql: sql + " AND instr(file_url, ?) = 1", arguments: arguments + [prefix])
+            count += db.changesCount
+        }
+        return count
     }
 
     private func enumerateAudioFiles(in folder: URL) -> [URL]? {

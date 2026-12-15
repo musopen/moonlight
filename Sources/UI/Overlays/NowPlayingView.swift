@@ -466,7 +466,8 @@ struct NowPlayingView: View {
                 .frame(maxWidth: min(900, size.width * 0.68))
 
             ZStack {
-                MoonampNowPlayingSpectrum()
+                SimulatedSpectrum(dotSize: 5)
+                    .background(MoonampNowPlayingLCDBox())
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
 
                 VStack(spacing: 14) {
@@ -885,7 +886,8 @@ struct NowPlayingView: View {
                 .frame(maxWidth: min(900, size.width * 0.68))
 
             ZStack {
-                MoonampNowPlayingSpectrum()
+                SimulatedSpectrum(dotSize: 5)
+                    .background(MoonampNowPlayingLCDBox())
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
 
                 MoonampNowPlayingTime(track: track, artworkSize: timeArtworkSize)
@@ -2145,102 +2147,6 @@ private struct TerminalNowPlayingBox: View {
             .fill(Color.black.opacity(0.44))
             .overlay(Rectangle().stroke(Color.dAccent.opacity(0.82), lineWidth: 1))
             .overlay(Rectangle().stroke(Color.dAccentStrong.opacity(0.18), lineWidth: 1).padding(3))
-    }
-}
-
-private struct MoonampNowPlayingSpectrum: View {
-    @EnvironmentObject private var controller: PlaybackController
-    @State private var phase: Double = 0
-    @State private var levels: [Float] = Array(repeating: 0, count: 32)
-    private let timer = Timer.publish(every: 0.12, on: .main, in: .common).autoconnect()
-
-    var body: some View {
-        GeometryReader { proxy in
-            ZStack(alignment: .bottomLeading) {
-                MoonampNowPlayingLCDBox()
-
-                Canvas { context, size in
-                    let dot: CGFloat = 5
-                    let gap: CGFloat = 5
-                    let columns = max(1, Int((size.width - 22) / (dot + gap)))
-                    let rows = max(1, Int((size.height - 18) / (dot + gap)))
-                    let displayLevels = normalizedLevels(columnCount: columns)
-
-                    for x in 0..<columns {
-                        for y in 0..<rows {
-                            let rect = CGRect(x: CGFloat(x) * (dot + gap) + 10, y: CGFloat(y) * (dot + gap) + 10, width: dot, height: dot)
-                            context.fill(Path(rect), with: .color(Color(hex: "#151730").opacity(0.82)))
-                        }
-                    }
-
-                    for x in 0..<columns {
-                        let level = Double(displayLevels[x])
-                        let activeRows = Int(max(1, round(level * Double(rows - 2))) + 1)
-                        for y in 0..<activeRows {
-                            let normalized = Double(y) / Double(max(1, rows - 1))
-                            let color: Color = normalized > 0.72
-                                ? Color(hex: "#ff4d16")
-                                : (normalized > 0.50 ? Color(hex: "#ffe65b") : Color(hex: "#00d348"))
-                            let drawY = size.height - CGFloat(y + 1) * (dot + gap) - 10
-                            let rect = CGRect(x: CGFloat(x) * (dot + gap) + 12, y: drawY, width: dot, height: dot)
-                            context.fill(Path(rect), with: .color(color))
-                        }
-                    }
-
-                    let baselineY = size.height - 12
-                    for x in 0..<columns {
-                        let rect = CGRect(x: CGFloat(x) * (dot + gap) + 10, y: baselineY, width: dot, height: dot)
-                        context.fill(Path(rect), with: .color(Color(hex: "#00a5e8")))
-                    }
-                }
-                .padding(5)
-                .allowsHitTesting(false)
-            }
-            .frame(width: proxy.size.width, height: proxy.size.height)
-        }
-        .onReceive(timer) { _ in phase += 0.35 }
-        .onReceive(audioLevelsPublisher) { newLevels in
-            guard !newLevels.isEmpty else { return }
-            levels = newLevels
-        }
-    }
-
-    private var audioLevelsPublisher: AnyPublisher<[Float], Never> {
-        if let provider = controller.engine as? AudioLevelProviding {
-            return provider.audioLevelsPublisher
-        }
-        return Just(Array(repeating: Float(0), count: 32)).eraseToAnyPublisher()
-    }
-
-    private func normalizedLevels(columnCount: Int) -> [Float] {
-        guard controller.isPlaying, controller.volume > 0.01 else {
-            return Array(repeating: 0, count: columnCount)
-        }
-
-        guard levels.contains(where: { $0 > 0.01 }) else {
-            var fallbackLevels: [Float] = []
-            fallbackLevels.reserveCapacity(columnCount)
-            for index in 0..<columnCount {
-                let wave = sin(phase + Double(index) * 0.52)
-                fallbackLevels.append(Float(0.14 + 0.10 * (wave + 1.0) * 0.5))
-            }
-            return fallbackLevels
-        }
-
-        let volumeScale = max(0, min(1, controller.volume))
-        var normalized: [Float] = []
-        normalized.reserveCapacity(columnCount)
-        for index in 0..<columnCount {
-            let progress = Double(index) / Double(max(1, columnCount - 1))
-            let source = progress * Double(levels.count - 1)
-            let lower = Int(floor(source))
-            let upper = min(levels.count - 1, lower + 1)
-            let t = Float(source - Double(lower))
-            let interpolated = levels[lower] * (1 - t) + levels[upper] * t
-            let shimmer = Float(0.05 * (sin(phase + Double(index) * 0.34) + 1.0))
-            normalized.append(min(1, max(0, (interpolated * 0.94 + shimmer) * volumeScale)))
-        }
-        return normalized
     }
 }
 

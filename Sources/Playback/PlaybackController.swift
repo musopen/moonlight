@@ -99,16 +99,20 @@ final class PlaybackController: ObservableObject {
     }
 
     private func startPlayback(track: Track, in tracks: [Track] = [], shouldIncrementPlayCount: Bool) {
+        defer { PlaybackTrace.mark("start handler finished") }
         playbackError = nil
         unavailableTrackForPlayback = nil
         playbackFolderUnavailable = false
 
+        PlaybackTrace.mark("start track=\(track.dbId ?? -1) queue=\(tracks.count)")
         let currentTrackRecord = refreshedTrack(for: track) ?? track
+        PlaybackTrace.mark("track refreshed")
         guard let url = URL(string: currentTrackRecord.fileURL) else {
             playbackError = "This track's file is unavailable."
             return
         }
         guard currentTrackRecord.isAvailable, fileExists(url) else {
+            PlaybackTrace.mark("file recovery")
             beginFileRecovery(
                 track: currentTrackRecord,
                 tracks: tracks,
@@ -117,7 +121,9 @@ final class PlaybackController: ObservableObject {
             return
         }
 
+        PlaybackTrace.mark("file available, refreshing queue")
         let requestedQueue = refreshedQueue(tracks.isEmpty ? [currentTrackRecord] : tracks)
+        PlaybackTrace.mark("queue refreshed")
         if isShuffled, !requestedQueue.hasSameTrackOrder(as: queue) {
             unshuffledQueue = requestedQueue
             queue = shuffledQueue(from: requestedQueue, keeping: currentTrackRecord)
@@ -133,21 +139,26 @@ final class PlaybackController: ObservableObject {
         let nextTrack = nextTrackAfterCurrent()
         preparedNextTrack = gaplessPlaybackEnabled ? nextTrack : nil
         do {
+            PlaybackTrace.mark("calling engine")
             try engine.play(url: url, nextURL: preparedNextTrack.flatMap { URL(string: $0.fileURL) })
         } catch {
             playbackError = error.localizedDescription
             isPlaying = false
             return
         }
+        PlaybackTrace.mark("engine returned")
         let restoredPosition = consumePendingRestorePosition(for: currentTrackRecord)
         if let restoredPosition {
+            PlaybackTrace.mark("restore seek")
             engine.seek(to: restoredPosition)
         }
         hasStartedPlayback = true
         isPlaying = true
         lastFMScrobbler?.trackDidStart(currentTrackRecord, position: engine.currentTime)
+        PlaybackTrace.mark("persist session")
         persistSession(positionOverride: restoredPosition)
         if shouldIncrementPlayCount {
+            PlaybackTrace.mark("increment play count")
             incrementPlayCount(for: track)
             UsageAnalytics.logPlaybackStarted(queueSize: queue.count, shuffled: isShuffled)
         }
@@ -256,6 +267,7 @@ final class PlaybackController: ObservableObject {
     }
 
     func togglePlayPause() {
+        PlaybackTrace.mark("toggle state=\(engine.state)")
         switch engine.state {
         case .playing, .loading:
             pausePlayback()

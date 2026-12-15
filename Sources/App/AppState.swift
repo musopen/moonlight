@@ -130,9 +130,9 @@ final class AppState: ObservableObject {
     private var pendingScanCompletionHandlers: [PendingScanRequest: [(ScanSummary?) -> Void]] = [:]
     private var isProcessingScanQueue = false
     private var scheduledScanTask: Task<Void, Never>?
+    private var volumeChanges: AnyCancellable?
     private var contactFeedbackToastTask: Task<Void, Never>?
-    private var liveDebounceTasks: [Int64: Task<Void, Never>] = [:]
-    private var liveScanCooldownUntil: [Int64: Date] = [:]
+    private let monitorsFolders: Bool
     private var sidebarCollapseStateBeforeNowPlaying: Bool?
     private var sidebarItemBeforeNowPlaying: SidebarItem?
     private var cloudSyncChangeCancellable: AnyCancellable?
@@ -151,15 +151,22 @@ final class AppState: ObservableObject {
         self.db = db
         self.playlistDuplicateAddResolver = playlistDuplicateAddResolver
         self.lastFMIntegration = lastFMIntegration
-        self.playbackController = PlaybackController(
+        self.monitorsFolders = startBackgroundTasks
+        let player = PlaybackController(
             db: db,
             lastFMScrobbler: lastFMIntegration.coordinator
         )
-        self.libraryScanner = LibraryScanner(db: db)
+        self.playbackController = player
+        let waitForPlayback: @Sendable () async -> Void = { @MainActor [weak player] in
+            while !Task.isCancelled && player?.engine.state == .loading {
+                try? await Task.sleep(for: .milliseconds(150))
+            }
+        }
+        self.libraryScanner = LibraryScanner(db: db, waitForPlayback: waitForPlayback)
         self.bookmarkStore = FolderBookmarkStore(db: db)
         self.metadataEditingService = MetadataEditingService(db: db, bookmarkStore: bookmarkStore)
         self.missingFileResolver = MissingFileResolver(db: db)
-        self.portableIdentityTagger = PortableIdentityTagger(db: db)
+        self.portableIdentityTagger = PortableIdentityTagger(db: db, waitForPlayback: waitForPlayback)
         self.cloudSync = CloudKitSyncCoordinator(manager: db)
         cloudSyncChangeCancellable = cloudSync.synchronizedLibraryChanges.$generation
             .dropFirst()
@@ -196,18 +203,18 @@ final class AppState: ObservableObject {
                     self?.cloudSync.status.protectionProblem = error.localizedDescription
                 }
             }
+            let notifications = NSWorkspace.shared.notificationCenter
+            volumeChanges = notifications.publisher(for: NSWorkspace.didMountNotification)
+                .merge(with: notifications.publisher(for: NSWorkspace.didUnmountNotification))
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self] _ in self?.refreshFolders() }
             startScheduledScanning()
-            Task { [weak self] in
-                try? await Task.sleep(for: .seconds(1))
-                await self?.scanAllFolders(trigger: .launch)
-            }
         }
     }
 
     deinit {
         scheduledScanTask?.cancel()
         contactFeedbackToastTask?.cancel()
-        liveDebounceTasks.values.forEach { $0.cancel() }
     }
 
     func showContactFeedbackSuccess() {
@@ -243,13 +250,19 @@ final class AppState: ObservableObject {
 
     // MARK: - Library scanning
 
-    func refreshFolders() {
+    func refreshFolders(addedID: Int64? = nil) {
         Task {
             let loaded = await bookmarkStore.resolvedFolders()
             self.folders = loaded
             self.refreshUnavailableLibraryFolders()
-            self.folderChangeMonitor.start(folders: loaded) { [weak self] url, id in
-                self?.folderDidChange(url: url, id: id)
+            guard self.monitorsFolders || addedID != nil else { return }
+            self.folderChangeMonitor.start(folders: loaded, db: self.db, resetID: addedID) { [weak self] url, id, changes, done in
+                let trigger: ScanTrigger = changes != nil ? .live : (id == addedID ? .folderAdded : .launch)
+                self?.enqueueScan(url: url, folderId: id,
+                                  mode: changes == nil ? .incremental : .liveIncremental,
+                                  trigger: trigger, changes: changes) { summary in
+                    done(summary?.failed == false && summary?.errorCount == 0)
+                }
             }
         }
     }
@@ -268,11 +281,7 @@ final class AppState: ObservableObject {
                     return
                 }
 
-                let folder = await bookmarkStore.resolvedFolders().first { $0.id == folderID }
-                refreshFolders()
-                // An incremental scan retains existing indexed tracks and only
-                // imports new or changed files in this newly-added folder.
-                enqueueScan(url: folder?.url ?? url, folderId: folderID, mode: .incremental, trigger: .folderAdded)
+                refreshFolders(addedID: folderID)
             } catch {
                 print("Bookmark error: \(error)")
             }
@@ -412,9 +421,10 @@ final class AppState: ObservableObject {
         folderId: Int64?,
         mode: ScanMode,
         trigger: ScanTrigger,
+        changes: ScanChanges? = nil,
         completion: ((ScanSummary?) -> Void)? = nil
     ) {
-        let request = PendingScanRequest(url: url, folderId: folderId, mode: mode, trigger: trigger)
+        let request = PendingScanRequest(url: url, folderId: folderId, mode: mode, trigger: trigger, changes: changes)
         if let completion {
             pendingScanCompletionHandlers[request, default: []].append(completion)
         }
@@ -443,11 +453,13 @@ final class AppState: ObservableObject {
     private func performScan(_ request: PendingScanRequest) async -> ScanSummary? {
         isScanning = true
         let showProgress = shouldSurfaceScanProgress(for: request)
+        let started = ProcessInfo.processInfo.systemUptime
         let summary = await libraryScanner.scan(
             folderURL: request.url,
             folderId: request.folderId,
             mode: request.mode,
-            trigger: request.trigger
+            trigger: request.trigger,
+            changes: request.changes
         ) { [weak self] summary in
             guard showProgress else { return }
             Task { @MainActor [weak self] in
@@ -457,6 +469,8 @@ final class AppState: ObservableObject {
         isScanning = false
 
         if let summary {
+            let elapsed = ProcessInfo.processInfo.systemUptime - started
+            PlaybackTrace.mark("scan \(request.trigger) seconds=\(elapsed) files=\(summary.totalFiles) changed=\(summary.changedFiles) missing=\(summary.missingFiles) errors=\(summary.errorCount)")
             lastScanSummary = summary
             UsageAnalytics.logScanCompleted(summary)
             updateFolderIssue(for: request, summary: summary)
@@ -536,22 +550,7 @@ final class AppState: ObservableObject {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(30 * 60))
                 guard !Task.isCancelled else { break }
-                await self?.scanAllFolders(trigger: .scheduled)
-            }
-        }
-    }
-
-    private func folderDidChange(url: URL, id: Int64) {
-        let cooldownDelay = liveScanCooldownUntil[id]?.timeIntervalSinceNow ?? 0
-        let delay = max(2, cooldownDelay)
-        liveDebounceTasks[id]?.cancel()
-        liveDebounceTasks[id] = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(delay))
-            guard !Task.isCancelled else { return }
-            await MainActor.run {
-                self?.liveDebounceTasks[id] = nil
-                self?.liveScanCooldownUntil[id] = Date().addingTimeInterval(5)
-                self?.enqueueScan(url: url, folderId: id, mode: .liveIncremental, trigger: .live)
+                self?.refreshFolders()
             }
         }
     }
@@ -672,13 +671,7 @@ final class AppState: ObservableObject {
                     from: oldURL,
                     to: newURL
                 )
-                refreshFolders()
-                enqueueScan(
-                    url: newURL,
-                    folderId: id,
-                    mode: .incremental,
-                    trigger: .folderAdded
-                )
+                refreshFolders(addedID: id)
             } catch {
                 let alert = NSAlert()
                 alert.messageText = "Couldn’t Reconnect Music Folder"
@@ -1549,6 +1542,7 @@ private struct PendingScanRequest: Hashable {
     let folderId: Int64?
     let mode: ScanMode
     let trigger: ScanTrigger
+    let changes: ScanChanges?
 }
 
 enum ScanProgress: Equatable {

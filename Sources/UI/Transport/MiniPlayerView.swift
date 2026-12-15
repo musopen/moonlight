@@ -371,7 +371,8 @@ private struct MoonampMiniPlayerView: View {
                 header
 
                 HStack(spacing: 12 * scale) {
-                    MoonampSpectrumView()
+                    SimulatedSpectrum(dotSize: 4)
+                        .background(MoonampLCDBox())
                         .frame(width: max(86, size.width * 0.31), height: max(62, size.height * 0.21))
 
                     MoonampTimeDisplay()
@@ -576,103 +577,55 @@ private struct MoonampBeveledBox: View {
     }
 }
 
-private struct MoonampSpectrumView: View {
+struct SimulatedSpectrum: View {
     @EnvironmentObject private var controller: PlaybackController
-    @State private var phase: Double = 0
-    @State private var levels: [Float] = Array(repeating: 0, count: 32)
-    private let timer = Timer.publish(every: 0.12, on: .main, in: .common).autoconnect()
+    let dotSize: CGFloat
 
     var body: some View {
-        GeometryReader { proxy in
-            ZStack(alignment: .bottomLeading) {
-                MoonampLCDBox()
-
-                Canvas { context, size in
-                    let dot: CGFloat = 4
-                    let gap: CGFloat = 4
-                    let columns = max(1, Int(size.width / (dot + gap)))
-                    let rows = max(1, Int(size.height / (dot + gap)))
-                    let displayLevels = normalizedLevels(columnCount: columns)
-
-                    for x in 0..<columns {
-                        for y in 0..<rows {
-                            let rect = CGRect(x: CGFloat(x) * (dot + gap) + 8, y: CGFloat(y) * (dot + gap) + 8, width: dot, height: dot)
-                            context.fill(Path(rect), with: .color(Color(hex: "#151730").opacity(0.82)))
+        let volume = controller.isPlaying ? Double(controller.volume) : 0
+        TimelineView(.animation(minimumInterval: 0.12, paused: volume <= 0)) { timeline in
+            let time = timeline.date.timeIntervalSinceReferenceDate
+            Canvas { context, size in
+                let spacing = dotSize * 2
+                let columns = max(0, Int(size.width / spacing))
+                let rows = max(0, Int(size.height / spacing) - 1)
+                let left = (size.width - CGFloat(columns) * spacing + dotSize) / 2
+                let bottom = size.height - spacing
+                for column in 0..<columns {
+                    let x = left + CGFloat(column) * spacing
+                    let level = Self.level(at: time, column: column) * volume
+                    let activeRows = Int((level * Double(rows)).rounded())
+                    let baseline = CGRect(x: x, y: bottom, width: dotSize, height: dotSize)
+                    context.fill(Path(baseline), with: .color(Color(hex: "#00a5e8")))
+                    for row in 0..<rows {
+                        let height = Double(row) / Double(max(1, rows - 1))
+                        let color: Color
+                        if row >= activeRows {
+                            color = Color(hex: "#151730").opacity(0.82)
+                        } else if height > 0.72 {
+                            color = Color(hex: "#ff4d16")
+                        } else if height > 0.50 {
+                            color = Color(hex: "#ffe65b")
+                        } else {
+                            color = Color(hex: "#00d348")
                         }
-                    }
-
-                    for x in 0..<columns {
-                        let activeRows = Int(round(Double(displayLevels[x]) * Double(rows)))
-                        for y in 0..<activeRows {
-                            let normalized = Double(y) / Double(max(1, rows - 1))
-                            let color: Color
-                            if normalized > 0.72 {
-                                color = Color(hex: "#ff4d16")
-                            } else if normalized > 0.50 {
-                                color = Color(hex: "#ffe65b")
-                            } else {
-                                color = Color(hex: "#00d348")
-                            }
-                            let drawY = size.height - CGFloat(y + 1) * (dot + gap) - 8
-                            let rect = CGRect(x: CGFloat(x) * (dot + gap) + 10, y: drawY, width: dot, height: dot)
-                            context.fill(Path(rect), with: .color(color))
-                        }
-                    }
-
-                    let baselineY = size.height - 10
-                    for x in 0..<columns {
-                        let rect = CGRect(x: CGFloat(x) * (dot + gap) + 8, y: baselineY, width: dot, height: dot)
-                        context.fill(Path(rect), with: .color(Color(hex: "#00a5e8")))
+                        let rect = baseline.offsetBy(dx: 0, dy: -CGFloat(row + 1) * spacing)
+                        context.fill(Path(rect), with: .color(color))
                     }
                 }
-                .padding(5)
-                .allowsHitTesting(false)
             }
-            .frame(width: proxy.size.width, height: proxy.size.height)
         }
-        .onReceive(timer) { _ in phase += 0.35 }
-        .onReceive(audioLevelsPublisher) { newLevels in
-            guard !newLevels.isEmpty else { return }
-            levels = newLevels
-        }
+        .padding(10)
+        .allowsHitTesting(false)
     }
 
-    private var audioLevelsPublisher: AnyPublisher<[Float], Never> {
-        if let provider = controller.engine as? AudioLevelProviding {
-            return provider.audioLevelsPublisher
-        }
-        return Just(Array(repeating: Float(0), count: 32)).eraseToAnyPublisher()
-    }
-
-    private func normalizedLevels(columnCount: Int) -> [Float] {
-        guard controller.isPlaying, controller.volume > 0.01 else {
-            return Array(repeating: 0, count: columnCount)
-        }
-
-        guard levels.contains(where: { $0 > 0.01 }) else {
-            var fallback: [Float] = []
-            fallback.reserveCapacity(columnCount)
-            for index in 0..<columnCount {
-                let wave = sin(phase + Double(index) * 0.58)
-                fallback.append(Float(0.10 + 0.04 * (wave + 1.0)))
-            }
-            return fallback
-        }
-
-        let volumeScale = max(0, min(1, controller.volume))
-        var normalized: [Float] = []
-        normalized.reserveCapacity(columnCount)
-        for index in 0..<columnCount {
-            let progress = Double(index) / Double(max(1, columnCount - 1))
-            let source = progress * Double(levels.count - 1)
-            let lower = Int(floor(source))
-            let upper = min(levels.count - 1, lower + 1)
-            let t = Float(source - Double(lower))
-            let interpolated = levels[lower] * (1 - t) + levels[upper] * t
-            let shimmer = Float(0.04 * (sin(phase + Double(index) * 0.41) + 1.0))
-            normalized.append(min(1, max(0, (interpolated + shimmer) * volumeScale)))
-        }
-        return normalized
+    // Nearby bars move together, with faster variation in individual columns.
+    private static func level(at time: TimeInterval, column: Int) -> Double {
+        let index = Double(column)
+        let swell = 0.52 + 0.13 * sin(time * 2.3)
+        let wave = 0.21 * sin(time * 4.7 + index * 0.56)
+        let flutter = 0.14 * sin(time * 9.1 + index * 2.37)
+        return swell + wave + flutter
     }
 }
 
