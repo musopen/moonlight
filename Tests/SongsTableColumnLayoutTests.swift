@@ -1,4 +1,5 @@
 import AppKit
+import GRDB
 import SwiftUI
 import XCTest
 @testable import Moonlight
@@ -25,12 +26,147 @@ final class LibraryLayoutTests: XCTestCase {
         XCTAssertEqual(MiniPlayerWindowMetrics.libraryFrame(in: defaults), libraryFrame)
     }
 
+    func testCompactAlbumRoutesCoverAndTitleClicksSeparately() async throws {
+        let state = AppState(db: try DatabaseManager(path: ":memory:"))
+        var played = 0
+        var opened = 0
+        let card = AlbumCard(
+            album: Album(id: 42, title: "Sample"), compact: true,
+            isSelected: false, isPlaying: false,
+            onTap: { opened += 1 }, onPlay: { played += 1 }
+        )
+        .environmentObject(state)
+        .frame(width: 520, height: 32)
+        let window = NSWindow(contentRect: NSRect(x: -4000, y: -4000, width: 520, height: 32),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.contentView = NSHostingView(rootView: card)
+        window.orderBack(nil)
+        window.contentView?.layoutSubtreeIfNeeded()
+        @MainActor func click(_ x: CGFloat) async throws {
+            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                let event = try XCTUnwrap(NSEvent.mouseEvent(
+                    with: type, location: NSPoint(x: x, y: 16), modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                    context: nil, eventNumber: 1, clickCount: 1, pressure: 1
+                ))
+                window.sendEvent(event)
+                await Task.yield()
+            }
+        }
+        try await click(7) // Inside the button, just outside the 28-point image.
+        XCTAssertEqual(played, 1)
+        XCTAssertEqual(opened, 0)
+        try await click(95)
+        XCTAssertEqual(played, 1)
+        XCTAssertEqual(opened, 1)
+    }
+
+    func testAlbumViewSwitchesRepeatedlyAfterScrolling() async throws {
+        let db = try DatabaseManager(path: ":memory:")
+        try db.write { db in
+            for id in 1...150 {
+                try db.execute(sql: "INSERT INTO albums(id,title) VALUES (?,?)", arguments: [id, "Album \(id)"])
+                try db.execute(sql: "INSERT INTO tracks(file_url,date_added,album_id) VALUES (?,CURRENT_TIMESTAMP,?)", arguments: ["file:///\(id).flac", id])
+            }
+        }
+        let state = AppState(db: db)
+        let suite = "AlbumToggle-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: "albumsCompactList")
+        final class Frames { var byID: [Int64: CGRect] = [:] }
+        let frames = Frames()
+        let view = AlbumsGridView()
+            .onPreferenceChange(AlbumFramePreferenceKey.self) { frames.byID = $0 }
+            .environmentObject(state)
+            .environmentObject(state.playbackController)
+            .defaultAppStorage(defaults)
+        let window = NSWindow(contentRect: NSRect(x: -4000, y: -4000, width: 980, height: 640),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let host = NSHostingView(rootView: view)
+        window.contentView = host
+        window.orderBack(nil)
+        @MainActor func children(_ view: NSView) -> [NSView] {
+            [view] + view.subviews.flatMap { children($0) }
+        }
+        @MainActor func waitForLayout(list: Bool) async throws -> (NSSegmentedControl, NSScrollView) {
+            // Inspect the actual album frames so a highlighted segment alone can't pass.
+            for _ in 0..<100 {
+                let views = children(host)
+                if let picker = views.compactMap({ $0 as? NSSegmentedControl }).first,
+                   picker.selectedSegment == (list ? 1 : 0),
+                   let scroll = views.compactMap({ $0 as? NSScrollView }).first(where: {
+                       // When switching, the previous scroll view can still be attached.
+                       // At 980 pt wide, the grid is taller than 150 compact rows.
+                       guard let height = $0.documentView?.frame.height else { return false }
+                       return list ? (5100..<5300).contains(height) : height > 5300
+                   }),
+                   let card = frames.byID.values.first,
+                   (card.height < 100) == list {
+                    return (picker, scroll)
+                }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            throw NSError(domain: "AlbumLayout", code: 1, userInfo: [
+                NSLocalizedDescriptionKey: "Album layout did not switch to \(list ? "list" : "grid")"
+            ])
+        }
+        var (picker, scroll) = try await waitForLayout(list: true)
+        // Each pair switches List → Grid and Grid → List. Include both ends and partial rows.
+        let positions: [CGFloat] = [0, 0, 0.42, 0.53, 0.76, 0.28, 1, 1, 0.12, 0.85]
+        for (i, fraction) in positions.enumerated() {
+            let height = try XCTUnwrap(scroll.documentView?.frame.height)
+            scroll.contentView.scroll(to: NSPoint(x: 0, y: fraction * (height - scroll.contentView.bounds.height)))
+            scroll.reflectScrolledClipView(scroll.contentView)
+            try await Task.sleep(for: .milliseconds(100))
+            let before = scroll.contentView.bounds
+            let anchor = try XCTUnwrap(frames.byID.filter { $0.value.intersects(before) }.min {
+                ($0.value.minY, $0.value.minX) < ($1.value.minY, $1.value.minX)
+            }?.key)
+            let target = i % 2
+            let point = picker.convert(NSPoint(x: picker.bounds.width * (target == 0 ? 0.25 : 0.75), y: picker.bounds.midY), to: nil)
+            @MainActor func event(_ type: NSEvent.EventType) throws -> NSEvent {
+                try XCTUnwrap(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                    context: nil, eventNumber: i, clickCount: 1, pressure: 1))
+            }
+            NSApp.postEvent(try event(.leftMouseUp), atStart: true)
+            window.sendEvent(try event(.leftMouseDown))
+            try await Task.sleep(for: .milliseconds(100))
+            (picker, scroll) = try await waitForLayout(list: target == 1)
+            XCTAssertEqual(defaults.bool(forKey: "albumsCompactList"), target == 1)
+            let after = scroll.contentView.bounds
+            XCTAssertTrue(frames.byID[anchor]?.intersects(after) == true, "Lost album \(anchor) switching at \(fraction)")
+        }
+    }
+
+    func testAlbumListPlaceholderMatchesThumbnailAtBothDisplayScales() throws {
+        let state = AppState(db: try DatabaseManager(path: ":memory:"))
+        for scale in [CGFloat(1), CGFloat(2)] {
+            let placeholder = AlbumListThumbnail(artworkID: nil)
+                .environmentObject(state)
+                .environment(\.displayScale, scale)
+            let renderer = ImageRenderer(content: placeholder)
+            renderer.scale = scale
+            let bitmap = try XCTUnwrap(renderer.cgImage)
+            XCTAssertEqual(bitmap.width, Int(28 * scale))
+            XCTAssertEqual(bitmap.height, bitmap.width)
+            XCTAssertEqual(AlbumListThumbnail.pixelSize(for: scale), bitmap.width)
+        }
+    }
+
     func testCompactAlbumRowStaysSingleLineAtNarrowWidths() throws {
+        let state = AppState(db: try DatabaseManager(path: ":memory:"))
         let album = Album(title: String(repeating: "Long Album ", count: 12),
                           albumArtist: String(repeating: "Ángel Romero ", count: 8), year: 1992)
         for scheme in [ColorScheme.light, .dark] {
             let row = AlbumCard(album: album, compact: true, isSelected: true, isPlaying: false,
                                 onTap: {}, onPlay: {})
+                .environmentObject(state)
                 .frame(width: 320)
                 .environment(\.colorScheme, scheme)
             let image = try XCTUnwrap(ImageRenderer(content: row).cgImage)

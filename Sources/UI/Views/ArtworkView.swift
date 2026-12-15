@@ -9,21 +9,32 @@ import AppKit
 import GRDB
 
 @MainActor
-private final class ArtworkImageCache {
+final class ArtworkImageCache {
     static let shared = ArtworkImageCache()
+    // Keep compact rows from evicting the grid's larger covers.
+    static let listThumbnails = ArtworkImageCache(byteLimit: 2 * 1024 * 1024, countLimit: 128)
 
     private let cache = NSCache<NSString, NSImage>()
+    private var version: Int?
 
-    private init() {
-        cache.countLimit = 600
+    init(byteLimit: Int = 256 * 1024 * 1024, countLimit: Int = 600) {
+        cache.totalCostLimit = byteLimit
+        cache.countLimit = countLimit
     }
 
-    func image(for key: String) -> NSImage? {
-        cache.object(forKey: key as NSString)
+    func image(for key: String, version: Int) -> NSImage? {
+        if self.version != version {
+            cache.removeAllObjects()
+            self.version = version
+        }
+        return cache.object(forKey: key as NSString)
     }
 
-    func set(_ image: NSImage, for key: String) {
-        cache.setObject(image, forKey: key as NSString)
+    func set(_ image: NSImage, for key: String, version: Int) {
+        guard self.version == version else { return }
+        // ImageIO thumbnails have a point size equal to their pixel dimensions.
+        let cost = Int(image.size.width * image.size.height) * 4
+        cache.setObject(image, forKey: key as NSString, cost: cost)
     }
 }
 
@@ -51,6 +62,11 @@ struct ArtworkView: View {
     var cornerRadius: CGFloat = 8
     var iconFont: Font = .title2
     var retainsPreviousImageWhileLoading = false
+    var isListThumbnail = false
+
+    private var imageCache: ArtworkImageCache {
+        isListThumbnail ? .listThumbnails : .shared
+    }
 
     @EnvironmentObject var appState: AppState
     @State private var image: NSImage?
@@ -74,37 +90,48 @@ struct ArtworkView: View {
         .onDisappear {
             loadTask?.cancel()
             loadTask = nil
+            if isListThumbnail { image = nil }
         }
-        .onChange(of: taskKey) { _, _ in
-            if !retainsPreviousImageWhileLoading {
-                image = nil
-            }
-            startLoad()
-        }
+        .onChange(of: taskKey) { _, _ in startLoad(clearPrevious: true) }
     }
 
     private var taskKey: String {
         "\(artworkId.map(String.init) ?? albumId.map { "album-\($0)" } ?? "nil")-\(large)-\(decodeMaxPixelSize ?? 0)-\(appState.libraryVersion)"
     }
 
-    private func startLoad() {
-        loadTask?.cancel()
-        loadTask = Task { await load() }
-    }
-
     @MainActor
-    private func load() async {
+    private func startLoad(clearPrevious: Bool = false) {
+        loadTask?.cancel()
+        loadTask = nil
+        guard artworkId != nil || albumId != nil else {
+            image = nil
+            return
+        }
         let key = taskKey
-        if let cached = ArtworkImageCache.shared.image(for: key) {
+        let version = appState.libraryVersion
+        if let cached = imageCache.image(for: key, version: version) {
             image = cached
             return
         }
 
+        if clearPrevious && !retainsPreviousImageWhileLoading {
+            image = nil
+        }
+        loadTask = Task { await load(key: key, version: version) }
+    }
+
+    @MainActor
+    private func load(key: String, version: Int) async {
+        guard !Task.isCancelled else { return }
         let albumId = albumId
         let artworkId = artworkId
         let dbManager = appState.db
-        let loadedImage = await Task.detached(priority: .userInitiated) {
-            try? dbManager.read { db -> NSImage? in
+        let column = large ? "data_large" : "data_small"
+        let maxPixelSize = decodeMaxPixelSize
+        let worker = Task.detached(priority: .userInitiated) { () -> NSImage? in
+            guard !Task.isCancelled else { return nil }
+            let data = try? dbManager.read { db -> Data? in
+                guard !Task.isCancelled else { return nil }
                 let resolvedArtworkId: Int64?
                 if let artworkId {
                     resolvedArtworkId = artworkId
@@ -115,19 +142,25 @@ struct ArtworkView: View {
                 }
 
                 guard let resolvedArtworkId else { return nil }
-                let column = large ? "data_large" : "data_small"
-                guard let data = try Data.fetchOne(
+                return try Data.fetchOne(
                     db,
                     sql: "SELECT \(column) FROM artwork WHERE id = ?",
                     arguments: [resolvedArtworkId]
-                ) else { return nil }
-                return Artwork.image(from: data, maxPixelSize: decodeMaxPixelSize)
+                )
             }
-        }.value ?? nil
+            // Release the library queue before decoding, so other reads can proceed.
+            guard let data, !Task.isCancelled else { return nil }
+            return Artwork.image(from: data, maxPixelSize: maxPixelSize)
+        }
+        let loadedImage = await withTaskCancellationHandler {
+            await worker.value
+        } onCancel: {
+            worker.cancel()
+        }
 
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, version == appState.libraryVersion else { return }
         if let loadedImage {
-            ArtworkImageCache.shared.set(loadedImage, for: key)
+            imageCache.set(loadedImage, for: key, version: version)
         }
         image = loadedImage
     }

@@ -199,7 +199,6 @@
 		E904B521B63123165E022931 /* SyncIdentityTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7C8785AB5E4EF6DFCE5946D4 /* SyncIdentityTests.swift */; };
 		E912B1685CA49395BD8F1A5C /* MetadataArchive.swift in Sources */ = {isa = PBXBuildFile; fileRef = C9CE7979D9DB2723ECE1977E /* MetadataArchive.swift */; };
 		E9FD1F8C0FA352A19EC4D57F /* Schema.swift in Sources */ = {isa = PBXBuildFile; fileRef = FF0D69E5417949E7149815EB /* Schema.swift */; };
-		EBF4FCC0871A86F8240BA944 /* radio-catalog.sqlite in Resources */ = {isa = PBXBuildFile; fileRef = B7307BDE9B822E1A02805130 /* radio-catalog.sqlite */; };
 		EC2CB69B5DB8B339F17BDBD7 /* MediaPlayer.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 42F48741EA834C088807DC51 /* MediaPlayer.framework */; };
 		EC66763B4028928D227C21C7 /* UsageAnalytics.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5952E46ABD7E041FEEA9F56 /* UsageAnalytics.swift */; };
 		EE4FD5D3E1B1F45A19E131A8 /* LunabitMono-Regular.ttf in Resources */ = {isa = PBXBuildFile; fileRef = E753EA0C24F8FCAFFBBF12A1 /* LunabitMono-Regular.ttf */; };
@@ -363,7 +362,6 @@
 		B2D44D5B51BEE70FE11FFE61 /* ChicagoFLF.ttf */ = {isa = PBXFileReference; lastKnownFileType = file; path = ChicagoFLF.ttf; sourceTree = "<group>"; };
 		B3382E6005D81CC8D218D6D7 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		B68903F3434F93151CDA8B83 /* MoonlightTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = MoonlightTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
-		B7307BDE9B822E1A02805130 /* radio-catalog.sqlite */ = {isa = PBXFileReference; lastKnownFileType = file; path = "radio-catalog.sqlite"; sourceTree = "<group>"; };
 		B7BA6EDA497914E9CA12C11E /* SPFKUtils-NOTICE.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = "SPFKUtils-NOTICE.txt"; sourceTree = "<group>"; };
 		B7FA3557438300118E72AB00 /* LastFMSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LastFMSettingsView.swift; sourceTree = "<group>"; };
 		B965ED07D16FC6BA219CCF87 /* M3UExporter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = M3UExporter.swift; sourceTree = "<group>"; };
@@ -782,15 +780,6 @@
 			path = Config;
 			sourceTree = "<group>";
 		};
-		D7F7175199B3A7DC4EFE663D /* Resources */ = {
-			isa = PBXGroup;
-			children = (
-				B7307BDE9B822E1A02805130 /* radio-catalog.sqlite */,
-			);
-			name = Resources;
-			path = Sources/Radio/Resources;
-			sourceTree = "<group>";
-		};
 		DD28D654E27042E8D212D3E4 /* PortableIdentity */ = {
 			isa = PBXGroup;
 			children = (
@@ -851,7 +840,6 @@
 				374A15B1A04EC9389AEDECDE /* Mobile */,
 				5EA3764ED85F1003BF89ECDB /* MobileTests */,
 				E342897766CD0568AEBFE34C /* Packages */,
-				D7F7175199B3A7DC4EFE663D /* Resources */,
 				75865085B66725A41AEF13EE /* Sources */,
 				DE6E2251F6D9A3AF52A3BED2 /* Tests */,
 				921EBB4EC5FDF878F47B3BCA /* Frameworks */,
@@ -906,6 +894,7 @@
 				C9591E77DCBD8DF21510A041 /* Sources */,
 				F579A6091F1CD0FA6AC9A1AD /* Resources */,
 				ED97DE2F501981EB59F415DF /* Frameworks */,
+				98D14A49B17F52EFDEE8B32D /* Compact reviewed radio catalog */,
 				F83C14A493D3D3D3A0FBB759 /* Copy optional Firebase configuration */,
 			);
 			buildRules = (
@@ -1078,7 +1067,6 @@
 				DDB7ACDD2DC84F24BB5B3856 /* TagLib-MPL-1.1.txt in Resources */,
 				45DA2274E53C75DC3AB2AA9F /* Vorbis-BSD-3-Clause.txt in Resources */,
 				0E81ABCF74416D98695BE507 /* mountains.mp4 in Resources */,
-				EBF4FCC0871A86F8240BA944 /* radio-catalog.sqlite in Resources */,
 				62CE77F9458E8C99C5DD26DD /* rain-flowers.mp4 in Resources */,
 				3E2E690C8F276EA10E3ABDC4 /* rain.mp4 in Resources */,
 				416037CB79937142D9A18F2A /* rain2.mp4 in Resources */,
@@ -1104,6 +1092,27 @@
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXShellScriptBuildPhase section */
+		98D14A49B17F52EFDEE8B32D /* Compact reviewed radio catalog */ = {
+			isa = PBXShellScriptBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+				"$(SRCROOT)/Sources/Radio/Resources/radio-catalog.sqlite",
+				"$(SRCROOT)/Config/compact-radio-catalog.sh",
+			);
+			name = "Compact reviewed radio catalog";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+				"$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/radio-catalog.sqlite",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "/bin/sh \"${SRCROOT}/Config/compact-radio-catalog.sh\"";
+		};
 		F83C14A493D3D3D3A0FBB759 /* Copy optional Firebase configuration */ = {
 			isa = PBXShellScriptBuildPhase;
 			alwaysOutOfDate = 1;
@@ -1476,7 +1485,7 @@
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				MACOSX_DEPLOYMENT_TARGET = 14.0;
-				MARKETING_VERSION = 1.4.6;
+				MARKETING_VERSION = 1.4.7;
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
 				MTL_FAST_MATH = YES;
 				ONLY_ACTIVE_ARCH = YES;
@@ -1560,7 +1569,7 @@
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				MACOSX_DEPLOYMENT_TARGET = 14.0;
-				MARKETING_VERSION = 1.4.6;
+				MARKETING_VERSION = 1.4.7;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
 				PRODUCT_NAME = "$(TARGET_NAME)";

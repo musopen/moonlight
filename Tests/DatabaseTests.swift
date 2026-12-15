@@ -6,6 +6,19 @@ import GRDB
 
 final class DatabaseTests: XCTestCase {
 
+    @MainActor
+    func testArtworkCacheInvalidatesOldCoversAndRejectsLateLoads() {
+        let cache = ArtworkImageCache()
+        let cover = NSImage(size: NSSize(width: 400, height: 400))
+        XCTAssertNil(cache.image(for: "cover", version: 1))
+        cache.set(cover, for: "cover", version: 1)
+        XCTAssertTrue(cache.image(for: "cover", version: 1) === cover)
+
+        XCTAssertNil(cache.image(for: "cover", version: 2))
+        cache.set(cover, for: "cover", version: 1)
+        XCTAssertNil(cache.image(for: "cover", version: 2))
+    }
+
     private var db: DatabaseManager!
     private var temporaryDirectory: URL!
 

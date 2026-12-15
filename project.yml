@@ -13,7 +13,7 @@ settings:
     SWIFT_VERSION: "6.0"
     MACOSX_DEPLOYMENT_TARGET: "14.0"
     ENABLE_HARDENED_RUNTIME: YES
-    MARKETING_VERSION: "1.4.6"
+    MARKETING_VERSION: "1.4.7"
     CURRENT_PROJECT_VERSION: "1"
 
 packages:
@@ -44,9 +44,14 @@ targets:
           - App/GoogleService-Info.plist
           - Mobile
           - Radio/Resources
-      - path: Sources/Radio/Resources/radio-catalog.sqlite
-        buildPhase: resources
     postBuildScripts:
+      - name: Compact reviewed radio catalog
+        script: /bin/sh "${SRCROOT}/Config/compact-radio-catalog.sh"
+        inputFiles:
+          - $(SRCROOT)/Sources/Radio/Resources/radio-catalog.sqlite
+          - $(SRCROOT)/Config/compact-radio-catalog.sh
+        outputFiles:
+          - $(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/radio-catalog.sqlite
       - name: Copy optional Firebase configuration
         path: Config/copy-firebase-config.sh
         basedOnDependencyAnalysis: false

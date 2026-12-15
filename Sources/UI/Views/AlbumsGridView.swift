@@ -1,9 +1,8 @@
 // AlbumsGridView.swift
 //
-// The Albums page: a cover grid or compact list for the whole library. Clicking a cover opens that
-// album; several albums can be selected (including by dragging a rectangle) to play, shuffle,
-// queue, edit tags or remove together, or dragged onto a playlist. The album tile shared by the
-// Artists and Genres pages is defined here too.
+// The Albums page shows a cover grid or a compact list. In the list, the cover controls
+// playback and the text opens the album. Both layouts support multi-selection and dragging
+// albums to playlists. Artists and Genres also use the album tile defined here.
 
 import AppKit
 import SwiftUI
@@ -22,6 +21,22 @@ struct AlbumsGridView: View {
     @State private var marqueeStart: CGPoint?
     @State private var marqueeCurrent: CGPoint?
     @State private var pendingPlaybackAlbumId: Int64?
+
+    // Keep the offset outside observable state so scrolling does not invalidate the grid.
+    private final class Viewport { var top: CGFloat = 0 }
+    @State private var viewport = Viewport()
+    @State private var anchorAlbumID: Int64?
+
+    private var layoutSelection: Binding<Bool> {
+        Binding(get: { compact }, set: { list in
+            guard list != compact else { return }
+            let top = viewport.top
+            anchorAlbumID = top <= 0 ? nil : albumFrames.lazy
+                .filter { $0.value.maxY > top }
+                .min { ($0.value.minY, $0.value.minX) < ($1.value.minY, $1.value.minX) }?.key
+            compact = list
+        })
+    }
 
     @AppStorage("albumsCompactList") private var compact = false
 
@@ -44,7 +59,7 @@ struct AlbumsGridView: View {
                     subtitle: albums.isEmpty ? nil : "\(albums.count.formatted()) albums",
                     trailing: AnyView(HStack {
                         if !selectedAlbums.isEmpty { selectedAlbumActions }
-                        Picker("Album view", selection: $compact) {
+                        Picker("Album view", selection: layoutSelection) {
                             Label("Grid", systemImage: "square.grid.2x2").tag(false)
                             Label("List", systemImage: "list.bullet").tag(true)
                         }
@@ -55,7 +70,15 @@ struct AlbumsGridView: View {
                         .help("Switch between album covers and a compact list")
                     })
                 )
-                albumGrid
+                ScrollViewReader { reader in
+                    albumGrid
+                        // Start with fresh row measurements when changing column count.
+                        .id(compact)
+                        .onChange(of: compact) { _, _ in
+                            guard let id = anchorAlbumID else { return }
+                            reader.scrollTo(Optional(id), anchor: .top)
+                        }
+                }
             }
             .opacity(selectedAlbum == nil ? 1 : 0)
             .allowsHitTesting(selectedAlbum == nil)
@@ -300,6 +323,9 @@ struct AlbumsGridView: View {
                         .frame(maxWidth: .infinity, minHeight: proxy.size.height, alignment: .topLeading)
                         .coordinateSpace(name: "albumsGrid")
                         .background(Color.bgContent)
+                        .onGeometryChange(for: CGFloat.self) { -$0.frame(in: .scrollView).minY } action: {
+                            viewport.top = $0
+                        }
                         .onPreferenceChange(AlbumFramePreferenceKey.self) { albumFrames = $0 }
                     }
                     .background(Color.bgContent)
@@ -405,8 +431,8 @@ struct AlbumsGridView: View {
 
     private func isCurrentAlbum(_ album: Album) -> Bool {
         guard let track = controller.currentTrack else { return false }
-        if let albumId = album.id, track.albumId == albumId {
-            return true
+        if let albumId = album.id, let currentId = track.albumId {
+            return currentId == albumId
         }
         return track.album == album.title
     }
@@ -505,6 +531,31 @@ struct AlbumsGridView: View {
     }
 }
 
+// Hover changes only the overlay, never the thumbnail request.
+struct AlbumListThumbnail: View, Equatable {
+    static let side: CGFloat = 28
+    let artworkID: Int64?
+    @Environment(\.displayScale) private var displayScale
+
+    static func pixelSize(for displayScale: CGFloat) -> Int {
+        Int((side * displayScale).rounded(.up))
+    }
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.artworkID == rhs.artworkID
+    }
+
+    var body: some View {
+        ArtworkView(
+            albumId: nil, artworkId: artworkID,
+            decodeMaxPixelSize: Self.pixelSize(for: displayScale),
+            cornerRadius: 4, iconFont: .system(size: 14),
+            isListThumbnail: true
+        )
+        .frame(width: Self.side, height: Self.side)
+    }
+}
+
 // MARK: - Album card (Doppler style)
 
 struct AlbumCard: View {
@@ -526,8 +577,24 @@ struct AlbumCard: View {
         if compact {
             HStack(spacing: 10) {
                 Button(action: onPlay) {
-                    Image(systemName: isPlaying ? "pause.fill" : "play.fill")
-                        .frame(width: 24, height: 28)
+                    AlbumListThumbnail(artworkID: album.artworkId)
+                        .equatable()
+                        .artworkTreatment(thumbnailTreatment)
+                        .overlay {
+                            if isHovered {
+                                RoundedRectangle(cornerRadius: 4)
+                                    .fill(.black.opacity(0.55))
+                                    .overlay {
+                                        Image(systemName: isPlaying ? "pause.fill" : "play.fill")
+                                            .font(.system(size: 13, weight: .semibold))
+                                            .foregroundStyle(.white)
+                                    }
+                                    .allowsHitTesting(false)
+                            }
+                        }
+                        // Inset the image without shrinking the button or moving the text.
+                        .frame(width: 32, height: 32)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(isPlaying ? "Pause \(album.title)" : "Play \(album.title)")
@@ -548,6 +615,7 @@ struct AlbumCard: View {
             .padding(.horizontal, 6)
             .background(isSelected ? Color.bgSelectedActive : (isHovered ? Color.bgHover : .clear),
                         in: RoundedRectangle(cornerRadius: 5))
+            .contentShape(Rectangle())
             .onHover { isHovered = $0 }
         } else {
             cover
@@ -765,7 +833,7 @@ private struct AlbumPlayOverlayIcon: View {
     }
 }
 
-private struct AlbumFramePreferenceKey: PreferenceKey {
+struct AlbumFramePreferenceKey: PreferenceKey {
     static let defaultValue: [Int64: CGRect] = [:]
 
     static func reduce(value: inout [Int64: CGRect], nextValue: () -> [Int64: CGRect]) {

@@ -235,7 +235,7 @@ final class ReviewedRadioCatalogTests: XCTestCase {
         try FileManager.default.copyItem(atPath: catalog.path, toPath: repairedPath)
         let repairedDB = try DatabaseQueue(path: repairedPath)
         try repairedDB.write { db in
-            let streamID = try XCTUnwrap(String.fetchOne(db, sql: "SELECT id FROM streams WHERE channel_id=? LIMIT 1", arguments: [channelID]))
+            let streamID = try XCTUnwrap(Int64.fetchOne(db, sql: "SELECT id FROM streams WHERE channel_id=? LIMIT 1", arguments: [channelID]))
             try db.execute(sql: "DELETE FROM stream_exclusions WHERE stream_id=?", arguments: [streamID])
             try db.execute(sql: "UPDATE streams SET is_default=1 WHERE id=?", arguments: [streamID])
         }
